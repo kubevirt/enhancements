@@ -17,5 +17,7 @@ knowledge_base:
       - README.md
       - files: veps/NNNN-vep-template/vep.md
         applyTo: "veps/**"
+      - files: docs/vep-writing-guide.md
+        applyTo: "veps/**"
       - files: docs/feature-lifecycle.md
         applyTo: "veps/**"
