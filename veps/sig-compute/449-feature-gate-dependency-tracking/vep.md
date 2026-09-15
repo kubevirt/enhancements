@@ -5,14 +5,14 @@
 ### Target releases
 
 - This VEP targets alpha for version: v1.11
-- This VEP targets beta for version:
-- This VEP targets GA for version:
+- This VEP targets beta for version: TBD
+- This VEP targets GA for version: TBD
 
 ### Release Signoff Checklist
 
 Items marked with (R) are required *prior to targeting to a milestone / release*.
 
-- [ ] (R) Enhancement issue created, which links to VEP dir in [kubevirt/enhancements](https://github.com/kubevirt/enhancements/issues/449)
+- [x] (R) Enhancement issue created, which links to VEP dir in [kubevirt/enhancements](https://github.com/kubevirt/enhancements/issues/449)
 - [ ] (R) Alpha target version is explicitly mentioned and approved
 - [ ] (R) Beta target version is explicitly mentioned and approved
 - [ ] (R) GA target version is explicitly mentioned and approved
