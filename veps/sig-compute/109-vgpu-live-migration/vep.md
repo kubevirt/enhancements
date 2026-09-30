@@ -14,7 +14,7 @@ For example, during the planning phase for version v1.123, do **not** target bet
 -->
 
 - This VEP targets alpha for version: v1.9
-- This VEP targets beta for version: v1.10
+- This VEP targets beta for version: v1.11
 - This VEP targets GA for version: TBD
 
 ### Release Signoff Checklist
@@ -45,7 +45,6 @@ GPU usage is increasing with more and more companies running AI workloads, so co
 * Do not want to change the live migration workflow for non vGPU enabled VMs.
 * Do not support live migration for passthrough or SRIOV vGPU
 * Do not support cross-cluster live migrations
-* Do not support live migrations for VMs with multiple vGPUs
 
 ## Definition of Users
 
@@ -62,17 +61,32 @@ https://github.com/kubevirt/kubevirt
 
 ## Design
 
+### KubeVirt migration checks
+
+In Alpha, virt-handler requires exactly one GPU and no generic host devices for vGPU migration. The GPU's resource name must appear in `permittedHostDevices.mediatedDevices`. The migration monitor disables post-copy for VMIs with VFIO devices.
+
+Both launcher pods request the extended resource named by `spec.domain.devices.gpus[].deviceName`. Kubernetes schedules the target only where that resource has capacity. KubeVirt's generic mdev plugin maps `mdevNameSelector` to the resource name, so a model-specific profile selects the same GPU model on both nodes. External device plugins define their own mapping.
+
 ### NVIDIA vGPU Migration Requirements
 
-KubeVirt live migration relies on NVIDIA's underlying support, which has the following requirements as documented in [vGPU Migration Support (RHEL with KVM release notes)](https://docs.nvidia.com/vgpu/latest/grid-vgpu-release-notes-red-hat-el-kvm/index.html#vgpu-migration-support):
-* **Virtual GPU Manager:** Must be identical across source and destination on RHEL KVM 9.4. From 9.6 onward, different versions are supported (unless NVIDIA states otherwise in release notes).
+NVIDIA documents GPU, host and guest OS support in the [RHEL with KVM release notes](https://docs.nvidia.com/vgpu/latest/grid-vgpu-release-notes-red-hat-el-kvm/validated-platforms.html#vgpu-migration-support) and [Ubuntu release notes](https://docs.nvidia.com/vgpu/latest/grid-vgpu-release-notes-ubuntu/validated-platforms.html#vgpu-migration-support).
+
+* **Virtual GPU Manager:** Must be identical across source and destination on Ubuntu and RHEL KVM 9.4. From RHEL KVM 9.6 onward, different versions are supported unless NVIDIA excludes the migration direction in the release notes.
 * **ECC Memory:** Must be configured identically (both enabled or disabled) on source and destination GPUs.
-* **Guest Drivers:** Must be compatible with the host Virtual GPU Manager.
-* **Limitations:** Migration will fail for GPUs with a GPU System Processor (GSP) or if the guest has CUDA unified memory, debuggers, or profilers enabled.
+* **Guest Drivers:** Must be compatible with both the source and destination Virtual GPU Managers.
+* Active **GPU System Processor (GSP) firmware** requires a driver release that supports GSP migration. [NVIDIA bug 5588139](https://docs.nvidia.com/vgpu/19.0/known-issues/bug-5588139-vgpu-migration-fails-for-gpus-with-gsp.html)
+* **CUDA restrictions** depend on the deployed release. VM owners must check whether unified memory can be enabled and whether debugging, profiling or Compute Sanitizer can be active during migration. [NVIDIA vGPU feature support](https://docs.nvidia.com/knowledge-base/latest/vgpu-features.html)
+* **GPU Topology:** Must be identical on source and destination hosts, including NVLink widths. [NVIDIA migration prerequisites](https://docs.nvidia.com/vgpu/latest/grid-vgpu-user-guide/modifying-vgpu-configuration.html#migrating-a-vm-configured-with-vgpu)
 
-For Alpha, KubeVirt requires identical Virtual GPU Manager versions and ECC settings across all nodes to satisfy the strictest NVIDIA requirements. This simplifies scheduling and will be addressed during Beta.
+### Scheduling
 
-[VEP 141](https://github.com/kubevirt/enhancements/issues/141) introduces a feature gate in KubeVirt, TargetSideMigrationHooks, to register and write QEMU hooks for the target `virt-launcher`. We will use this new infrastructure to mutate the domain XML with the updated mdev UUID, which will be the one assigned to the target `virt-launcher` by `gpu.CreateHostDevices()` in `manager.go`. VGPU live migration will only be available with the TargetSideMigrationHooks feature gate enabled. 
+With device plugins, operators must restrict migration to compatible targets in Alpha, Beta 1 and later releases. Encoding compatibility in resource names would require a pool for each combination of profile, NVLink width and ECC setting. During upgrades, operators can cordon nodes or set `spec.addedNodeSelector` on the migration, directly or through a `MutatingAdmissionPolicy`.
+
+In Beta 2, KubeVirt will use vendor-provided compatibility information to select targets through Dynamic Resource Allocation (DRA). Vendors define the rules for their hardware and software releases. One option under discussion is to match per-device `ResourceSlice` attributes with CEL selectors. If the design uses `firstAvailable`, every alternative must satisfy the same compatibility requirements.
+
+### Migration target setup
+
+vGPU live migration requires both `MDevVGPULiveMigration` (called `VGPULiveMigration` in earlier implementations) and `TargetSideMigrationHooks`. The generic mdev plugin passes the target's allocated UUID to `virt-launcher` in a resource-specific environment variable. The target uses `gpu.CreateHostDevices()` and the QEMU hook to write that UUID into the destination domain XML. [VEP 141](https://github.com/kubevirt/enhancements/issues/141)
 
 Once the destination XML contains the correct fields, the live migration can begin. Libvirt/QEMU already support vGPU live migration for mdev (since Libvirt 8.6.0 and QEMU 8.1.0) and will do the actual migration, so no further work is needed by KubeVirt to migrate the vGPU. Some migration configs at the Libvirt/QEMU level, such as the migration method or downtime limit, may be necessary however.
 
@@ -109,6 +123,12 @@ N/A
 
 Instead of relying on a QEMU hook, a Libvirt API could be introduced to allow KubeVirt to update the destination XML at the start of migration via callbacks. However, previous discussions asking for this API haven’t made progress.
 
+Exposing a node label such as `kubevirt.io/vgpu-host-driver-version` or `vgpu-host-driver-version.kubevirt.io/nvidia` for Beta 1 scheduling was also considered and rejected:
+* KubeVirt would need to extract a vendor-specific driver version and maintain it as a permanent user-visible node label API, even though NVIDIA's DRA driver already exposes a semver `driverVersion` device attribute.
+* Cross-version compatibility rules depend on the host OS and vendor release notes (e.g., supported on RHEL 9.6+, unsupported on Ubuntu), which KubeVirt should not own; requiring exact matches breaks rolling upgrades where cross-version migration is supported, while soft preferences still allow incompatible placements when same-version capacity is full.
+* Even if we let the user own the compatability matrix, its unclear where it should go. On first though one would think it should go in the VM's node affinity. But that does not make sense because we don't know which live migration targets are compatible until after we already landed on the node! Other options will require users to mingle with implementation details (e.g. pod spec).
+* Host driver version does not generalize to AMD or Intel vGPU migrations (for example, Intel's `xe` vGPU drivers are upstream in the mainline kernel and depend on per-GPU GuC firmware and stepping rather than a host vGPU manager version).
+
 ## Scalability
 
 The unix socket used will be `/var/run/kubevirt/migration-hook-socket` introduced in PR [16212](https://github.com/kubevirt/kubevirt/pull/16212). A target `virt-launcher` pod will have at most one of this socket open at a time, so it should be possible to live migrate a large number of VMs concurrently without significant performance issues. KubeVirt also imposes its own limitations on the number of live migrations on a node and cluster-wide level.
@@ -133,20 +153,25 @@ N/A
 
 * Implement basic functionality and testing.
 * Limitations
-    * Users must ensure all worker nodes have identical NVIDIA Virtual GPU Manager versions and matching GPU ECC configurations.
-    * Users must comply with NVIDIA's other migration limitations (e.g., no GSP GPUs, no CUDA unified memory in the guest).
+    * Cluster operators must ensure eligible hosts meet the NVIDIA vGPU migration requirements above. VM owners must meet the guest driver and CUDA requirements.
     * KubeVirt is unable to estimate the maximum period for the migration. Use a hard limit that is equal to the existing   calculated values (which ignore gpu info)
 * Figure out how to handle any data loss during the migration.
 
-### Beta
+### Beta 1
 
-* KubeVirt will take hypervisor OS, Virtual GPU Manager version, and ECC configuration into account when scheduling migrations, relaxing the identical version requirement where NVIDIA allows (e.g., RHEL KVM 9.6+).
 * Allow migration for VMs with multiple vGPUs.
-* Test migration alongside VEP 248 which added a stall detector (relevant for vGPU Migration since w/o VEP 248, migration cannot succeed unless we enable `AllowWorkloadDisruption`)
-  * QEMU **11.1+** with full VFIO remaining-bytes support so switchover decisions account for VFIO device state.
-* E2E Tests
+* Document how operators select hosts with compatible vGPU software and matching ECC settings.
+* End-to-end tests must pass for vGPU live migration using device plugins.
+* Test migration with [VEP 248 stall detection](../248-migration-convergence/vep.md) on QEMU 11.1+. Without stall detection, the tested workloads could not meet QEMU's default 300 ms downtime target and migrated only with `allowWorkloadDisruption` enabled.
 * Needs [VEP 141](https://github.com/kubevirt/enhancements/issues/141) to be in Beta.
+
+### Beta 2
+
+* End-to-end tests must pass for vGPU live migration using DRA.
+* Implement DRA target selection using vendor rules for host driver, firmware and GPU ECC compatibility. Cover both cases in the DRA tests: migration selects a compatible GPU when available and leaves the target unscheduled when only incompatible GPUs are available.
+* Repeat the stall-detection test with DRA on QEMU 11.1+. Verify that the detector accounts for remaining VFIO device data. Earlier reports omitted it, which caused premature stall detection. [QEMU remaining-data change](https://gitlab.com/qemu-project/qemu/-/commit/468e507485c2c180371c9dafbd5e9ce65c10a4b9)
 
 ### GA
 
+* Stability and user feedback from Beta 2.
 * Needs [VEP 141](https://github.com/kubevirt/enhancements/issues/141) to be in GA.
