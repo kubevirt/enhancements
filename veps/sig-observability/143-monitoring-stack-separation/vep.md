@@ -361,6 +361,104 @@ onward, the only source for these metrics, recording rules, and alerts is the
 `kubevirt-observability-controller`. Users who depend on any of these **must**
 install the new controller before upgrading to this release.
 
+### Per-command transition of Guest agent commands
+
+Every category the controller requests turns into a command executed by
+`qemu-guest-agent` inside the guest, at most once per the command's cache TTL.
+KubeVirt's own agent poller in `virt-launcher` is already issuing commands on
+its own schedule. A single cutover would therefore leave two independent
+schedules asking the same guest for the same information, with the cost landing
+inside the user's workload.
+
+Guest agent metrics are consequently migrated **one command at a time**, over
+the course of beta, and the controller only issues a command when a metric
+derived from it is enabled.
+
+Collection in `kubevirt-observability-controller` is opt-in. The
+`--enable-vmstats` flag defaults to `false`. The flag also depends on
+KubeVirt's `VMStatsCollector` feature gate, since `virt-handler` answers
+`/v1/vmstats` with 403 while the gate is off, so a cluster that has not enabled
+the gate collects nothing through this path no matter how the controller is
+configured.
+
+With collection on, `GetVMStats` requests are built per VMI from the set of
+enabled metrics, so a category is only included when at least one enabled
+metric is calculated from it. The enabled set comes from the
+`--metrics-allowlist` supplied by whoever deploys the controller. No guest
+agent command is therefore issued on behalf of a metric that is not exposed.
+
+**The default allowlist tracks what KubeVirt publishes.** The controller's
+metric groups are on by default exactly when KubeVirt does not publish their
+contents itself, which is what keeps the zero-flag configuration from
+double-publishing a series. That rule also runs in the other direction here:
+from the release in which `virt-handler` stops emitting a metric, that metric
+belongs to the controller's default selection, so a deployment that passes no
+`--metrics-allowlist` keeps the series it had before the upgrade.
+
+**Duplication, the opposite case.** The default configuration cannot produce
+it because a group is off while KubeVirt publishes its contents.
+It takes an allowlist widened past the default: with the gate on and the
+command not yet transitioned, both emitters are live and the two series are
+identical except in their target labels. The remedy
+is the one Phase 1 already gives for cluster-state metrics: drop one of the two
+at scrape time with a metric relabeling rule keyed on `job`.
+
+**Names and labels are preserved.** Each transitioned metric keeps its name,
+type, help text and label set, including the identity labels (`namespace`,
+`name`, and `node` where `virt-handler` sets it). Renames and label changes are
+out of scope for the transition.
+
+The unavoidable exception is the Prometheus target labels. The series are
+exposed by a different pod and scraped from a different endpoint, so `job`,
+`instance`, `pod`, `container`, `service` and `endpoint` take different values.
+A query that selects guest agent metrics by `job="kubevirt-prometheus-metrics"`
+has to drop or widen that matcher.
+
+**Per-command steps**:
+
+1. **Verify consumers.** Identify everything in KubeVirt fed by the guest agent
+   command. Metrics can be moved but `VirtualMachineInstance` status
+   fields and the guest agent subresources (`/guestosinfo`, `/userlist`,
+   `/filesystemlist`) cannot.
+2. **Collect in the controller.** The controller implements the metrics derived
+   from the command, with the same names, types and labels `virt-handler`
+   emits, asserted by a test per metric. The category is not requested unless
+   an enabled metric needs it.
+3. **Measure.** The `VMStatsCollector` gate is cluster-wide and binary, so
+   toggling it switches every command transitioned so far at once; a gate
+   off/on comparison measures the aggregate, not this command. Isolation comes
+   from the allowlist instead: hold the gate on and toggle only the metrics
+   derived from this command in `--metrics-allowlist`, which adds or removes
+   exactly its category, since requests are built from the enabled metric set.
+   Three points, measured as agent round trips per guest and command latency:
+   the command disabled in the controller, which is current behaviour with the
+   legacy poll as the only caller; the command enabled with step 4 not yet
+   done, the transient state where both callers are live and the worst case for
+   the guest; and the same measurement repeated after step 4, when the
+   controller is the only caller. The aggregate gate off/on comparison is still
+   run, once per release, as a check on the cumulative effect rather than as
+   the per-command measurement.
+4. **Remove from KubeVirt.** `virt-handler` stops scraping the command's data
+   from `virt-launcher` and stops emitting the corresponding metric, and in the
+   same release the metric joins the controller's default selection, so a
+   gate-enabled cluster running the controller with no allowlist flags sees no
+   change in the series it gets. If step 1 found no other consumer,
+   `virt-launcher` also drops the command from its agent poller.
+
+**The removals stay behind the feature gate.** During beta, every command removal
+will be guarded by the same `VMStatsCollector` feature gate that guards the rest
+of the KubeVirt-side change, which is still in place for the whole of beta.
+
+With the gate enabled, `GetVMStats` can be served, and the legacy poll and
+`virt-handler` metric for a transitioned command are gone. With
+the gate disabled, `virt-launcher` keeps its original poll and `virt-handler`
+keeps emitting, for every command, transitioned or not. The removals are
+therefore reversible per cluster without a downgrade, but only as a set: the
+gate reverts every transitioned command at once, not one of them. Narrowing to
+a single command is a controller-side operation, through
+`--metrics-allowlist`. The duplication is bounded at every point in the
+transition.
+
 ### Timeline summary
 
 | Release | virt-controller metrics | PrometheusRule reconciliation (virt-operator) | kubevirt-observability-controller | Action required |
@@ -376,6 +474,12 @@ install the new controller before upgrading to this release.
   `kubevirt-observability-controller`.
 - Release N+1 release notes will list the removal as a breaking change with
   a link to the installation guide for the new controller.
+- Each guest agent command removed from `virt-handler` will be called out
+  individually in that release's notes, naming the metrics affected, stating
+  that the controller exposes them by default from that release, giving the
+  allowlist entry for anyone who has pinned an explicit allowlist and so does
+  not pick up the new default, and flagging the target-label change for
+  queries that match on `job` or `pod`.
 
 ## Functional Testing Approach
 
@@ -530,6 +634,17 @@ Refer to https://github.com/kubevirt/community/blob/main/design-proposals/featur
 - [ ] E2E tests covering upgrade/rollback scenarios and gRPC fallback
 - [ ] Legacy individual monitoring RPCs deprecated in documentation
 - [ ] Performance benchmarks comparing per-scrape latency before and after
+- [ ] Per-command guest agent transition mechanism in place: `GetVMStats`
+  categories resolved from the set of enabled metrics, driven by the metric
+  allowlist supplied by the deployer
+- [ ] Every metric transitioned so far is in the controller's default metric
+  selection from the release that removed it from `virt-handler`, with a test
+  asserting the default set covers what `virt-handler` no longer emits
+- [ ] Name, type and label parity between the `virt-handler` series and the
+  controller series asserted per transitioned metric
+- [ ] `VMStatsCollector` feature gate graduated to beta and still guarding every
+  guest agent command removed from `virt-handler`, so disabling it restores the
+  pre-transition behaviour
 
 ### GA
 
@@ -539,5 +654,9 @@ Refer to https://github.com/kubevirt/community/blob/main/design-proposals/featur
   reconciliation removed from `virt-operator` (release N+1);
   `kubevirt-observability-controller` is the sole source for metrics, recording
   rules, and alerts
+- [ ] All in-scope guest agent commands transitioned; `virt-launcher` no longer
+  polls any command kept alive solely to feed a metric
+- [ ] `VMStatsCollector` feature gate removed; the guest agent command removals
+  become unconditional
 - [ ] Upgrade/rollback tests pass across two consecutive releases
 - [ ] Documentation updated with new architecture diagrams and operator guide
