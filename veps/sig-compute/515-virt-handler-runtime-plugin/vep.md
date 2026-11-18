@@ -114,7 +114,8 @@ target launchers on different nodes.
 
 Connect to the UNIX socket and use Linux `SO_PEERCRED` to obtain its server PID.
 The plugin needs host PID visibility and may inspect the server's parent and
-process tree to locate its VMM.
+process tree to locate its VMM. From the `virt-launcher` PID, the plugin can identify
+any VMM process (or any other process that needs adjusting) that lives in the same PID namespace.
 
 #### `HandleHousekeepingResources`
 
