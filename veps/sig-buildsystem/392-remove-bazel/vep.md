@@ -21,7 +21,7 @@ Items marked with (R) are required *prior to targeting to a milestone / release*
 
 This VEP proposes the complete removal of Bazel from the KubeVirt project. Bazel is currently used across the entire build lifecycle: compiling Go binaries, running unit tests, running functional tests, building container images, managing RPM dependencies via bazeldnf, and cross-compiling for non-amd64 architectures. The existing Makefiles already serve as the developer-facing entry point but currently delegate to Bazel commands underneath.
 
-This VEP outlines a phased migration strategy replacing Bazel with standard tooling: `go build`/`go test` for compilation and testing, Containerfiles for image builds, and bazeldnf invoked as a standalone CLI (without Bazel) for RPM dependency resolution. The initial implementation PR demonstrates the full non-Bazel build path including binary compilation, unit/functional tests, base and component image builds, and multi-arch support, all without invoking Bazel.
+This VEP outlines a phased migration strategy replacing Bazel with standard tooling: `go build`/`go test` for compilation and testing, Containerfiles for image builds, and bazeldnf invoked as a standalone CLI (without Bazel) for RPM dependency resolution. The [kubevirt-no-bazel](https://github.com/kubevirt/kubevirt-no-bazel) fork demonstrates the full non-Bazel build path including binary compilation, unit/functional tests, base and component image builds, and multi-arch support, all without invoking Bazel.
 
 ## Motivation
 
@@ -82,6 +82,7 @@ References:
 
 - [kubevirt/kubevirt](https://github.com/kubevirt/kubevirt)
 - [kubevirt/project-infra](https://github.com/kubevirt/project-infra) (prow job definitions need updating to use non-Bazel targets)
+- [kubevirt/kubevirt-no-bazel](https://github.com/kubevirt/kubevirt-no-bazel) (the development fork, see [Development approach](#development-approach))
 
 ## Design
 
@@ -96,16 +97,16 @@ During the v1.10.0 cycle, implementation happens in a fork of `kubevirt/kubevirt
 - Bespoke prow jobs can be set up in `project-infra` targeting the fork, giving full CI signal on the new build path without flooding `kubevirt/kubevirt` presubmits or breaking existing jobs
 - The two build systems are completely isolated during development rather than needing a switching mechanism within the same repo
 
-Once validated, the fork's changes are merged into main targeting v1.11.0 for Alpha. Alpha and Beta changes are upstreamed from the fork to main.
+For Alpha, the fork's changes are upstreamed to kubevirt/kubevirt main before the v1.11.0 code freeze, while the Bazel-based jobs keep running unchanged. The Beta changes are upstreamed from the fork the same way.
 
 ### Phase 1: Replace Bazel for builds and tests (Alpha)
 
-- **Base images**: Decouple RPM-dependent base images from the main build using Containerfiles — see [kubevirt#18286](https://github.com/kubevirt/kubevirt/pull/18286).
-- **Component images**: Each KubeVirt component image gets a multi-stage Containerfile that uses pre-built base images, copies in Go-compiled binaries, and configures the runtime environment.
-- **Binary compilation**: Replace Bazel `go_binary` targets with standard `go build` commands executed inside multi-stage Containerfiles.
+- **Base images**: Decouple RPM-dependent base images from the main build. They are built from Containerfiles, published separately (see [Publishing base images](#publishing-base-images)) and pinned by digest — see [kubevirt-no-bazel#8](https://github.com/kubevirt/kubevirt-no-bazel/pull/8).
+- **Component images**: Each KubeVirt component image gets a Containerfile that starts from its base image, copies in the compiled programs, and configures the runtime environment.
+- **Binary compilation**: Replace Bazel `go_binary` targets with standard `go build`. The programs of all images for one architecture are compiled in a single run in the builder container (`hack/dockerized`) before the image build, so they share the Go build cache, and the Containerfiles only copy them.
 - **Testing**: Replace `go_test` Bazel targets with standard `go test` invocations. Unit tests and functional tests run directly via Go tooling.
-- **Cross-compilation**: Go's built-in cross-compilation (`GOOS`/`GOARCH`) for pure Go binaries. C cross-compilation for `cmd/container-disk-v2alpha/main.c` (requires a C cross-compiler toolchain). CGO cross-compilation for `virt-launcher` (libvirt) and `pkg/virt-handler/node-labeller/kvm-caps-info-plugin_amd64.go` (KVM capability detection, amd64 only). Multi-arch container builds via `podman build --platform` or `buildx`.
-- **RPM dependency resolution**: RPM resolution uses bazeldnf invoked as a standalone CLI, without Bazel. `hack/rpm-deps.sh` runs `bazeldnf fetch` and `bazeldnf rpmtree` to resolve and pin RPM packages, while `hack/rpm-base-images/generate-rpm-tars.sh` downloads the pinned RPMs and produces rootfs tars via `bazeldnf rpm2tar`. See [kubevirt#18534](https://github.com/kubevirt/kubevirt/pull/18534).
+- **Cross-compilation**: Go's built-in cross-compilation (`GOOS`/`GOARCH`) for pure Go binaries. C cross-compilation for `cmd/container-disk-v2alpha/main.c` and `cmd/virt-launcher-monitor/main.c` (requires a C cross-compiler toolchain). CGO cross-compilation for `virt-launcher` (libvirt), `virt-exportserver` (libnbd) and `pkg/virt-handler/node-labeller/kvm-caps-info-plugin_amd64.go` (KVM capability detection, amd64 only). Multi-arch container builds via `podman build --platform` or `buildx`. For another architecture, the programs are cross-compiled in the builder-cross image, and virt-launcher, virt-handler and virt-exportserver link against the libvirt-devel base image of that architecture, so no emulation is needed.
+- **RPM dependency resolution**: RPM resolution uses bazeldnf invoked as a standalone CLI, without Bazel. `hack/rpm-deps.sh` runs `bazeldnf fetch` and `bazeldnf rpmtree` to resolve and pin RPM packages, while `hack/rpm-base-images/generate-rpm-tars.sh` downloads the pinned RPMs and produces rootfs tars via `bazeldnf rpm2tar`. See [kubevirt-no-bazel#4](https://github.com/kubevirt/kubevirt-no-bazel/pull/4). Since kubevirt/kubevirt moved to Bazel 9 and bzlmod ([kubevirt#19610](https://github.com/kubevirt/kubevirt/pull/19610)), the RPM pins live in `rpms.json`, a bazeldnf lockfile that the standalone bazeldnf reads as well. A longer-term follow-up is to evaluate replacing bazeldnf with native DNF lockfile tooling such as [libpkgmanifest](https://github.com/rpm-software-management/libpkgmanifest) once it is stable (it is pre-1.0 today); [Hermeto](https://github.com/hermetoproject/hermeto/blob/main/docs/rpm.md) expects the same tooling to replace its RPM backend.
 
 ### Dependency fetch resilience
 
@@ -113,9 +114,34 @@ Today, Bazel's remote HTTP cache (`bazel-cache.kubevirt-prow.svc.cluster.local`)
 
 **Go modules**: KubeVirt vendors all Go dependencies in the `vendor/` directory (checked into git). Builds use `-mod=vendor` and `GOPROXY=off`, so zero network access is needed to resolve or download Go modules at build time. This is unchanged by the Bazel removal and already matches the hermeticity Bazel provided for Go dependencies.
 
-**RPM packages**: RPM URLs and SHA checksums are pinned in `WORKSPACE` (checked into git), providing the same determinism as Bazel's `rpm()` rules. Each RPM entry in `WORKSPACE` already includes both an upstream CentOS mirror URL and a GCS mirror URL (`storage.googleapis.com/builddeps/<sha256>`). Base images are decoupled from the main build — regular CI pulls pre-built base images from the registry and never fetches RPMs directly. Only the "rebuild base images" workflow (triggered when RPM dependencies change) needs to download RPM packages. The `generate-rpm-tars.sh` script tries the GCS mirror first and falls back to upstream mirrors, providing the same resilience that Bazel's multi-URL fetching provided.
+**RPM packages**: RPM URLs and checksums are pinned in `rpms.json` (checked into git), providing the same determinism as Bazel's `rpm()` rules. Each RPM entry already includes both an upstream CentOS mirror URL and a GCS mirror URL (`storage.googleapis.com/builddeps/<sha256>`). Base images are decoupled from the main build — regular CI pulls pre-built base images from the registry and never fetches RPMs directly. Only the "rebuild base images" workflow (triggered when RPM dependencies change, see [Publishing base images](#publishing-base-images)) needs to download RPM packages. The `generate-rpm-tars.sh` script tries the GCS mirror first and falls back to upstream mirrors, providing the same resilience that Bazel's multi-URL fetching provided.
 
-**Container base images**: Base image references in Containerfiles will be pinned by digest (`@sha256:...`) rather than mutable tags. This ensures immutability and makes builds fail deterministically rather than silently pulling a changed image. The builder image is already pinned to a specific version.
+**Container base images**: Base images are pinned by digest (`@sha256:...`) in `hack/rpm-base-images/BASE_IMAGE_VERSIONS` rather than by mutable tags, and passed to the Containerfiles as build arguments. This ensures immutability and makes builds fail deterministically rather than silently pulling a changed image. The builder image is already pinned to a specific version.
+
+### Publishing base images
+
+Contributors cannot push to `quay.io/kubevirt`, yet the RPMs change every week through the RPM bump bot, through manual bumps, and through security backports to release branches. The base images are therefore published the way the builder image is today:
+
+| Builder image (today) | Base images |
+|---|---|
+| Pinned in `hack/dockerized` | Pinned by digest in `hack/rpm-base-images/BASE_IMAGE_VERSIONS` |
+| The `publish-kubevirt-builder` postsubmit pushes new images after a merge that changes `hack/builder/` | A `publish-kubevirt-base-images` postsubmit pushes new images after a merge that changes `rpm/`, `rpms.json`, `MODULE.bazel` (the libguestfs appliance pins), `hack/rpmtree-utils.sh`, or the Containerfiles and scripts in `hack/rpm-base-images/` |
+| A PR then bumps the pinned version | The same job opens a PR that updates `BASE_IMAGE_VERSIONS` |
+
+1. Before merge, the e2e jobs of a PR that changes these inputs rebuild the base images with its changes, for the architecture of the CI node, and test with them.
+2. After merge, the postsubmit builds the base images for CentOS Stream 9 and 10, for amd64, arm64 and s390x, on one amd64 node, which works because the base-image Containerfiles run nothing for the target architecture, and pushes them to `quay.io/kubevirt`. It runs on main and on the release branches that use the container build.
+3. The same job opens a PR, with `git-pr.sh` like the other bots, that updates `BASE_IMAGE_VERSIONS` with the new digests. Until that PR merges, builds keep using the previous base images, the same short delay as after a builder change.
+
+Base images on `quay.io/kubevirt` are never deleted, so releases stay reproducible. Three of them have a `-base` suffix (`libguestfs-tools-base`, `pr-helper-base`, `sidecar-shim-base`), because `quay.io/kubevirt` already has release repositories with those names.
+
+#### Stale base images
+
+Until the digest PR from step 3 merges, `BASE_IMAGE_VERSIONS` pins base images built from the previous RPMs. That is acceptable for presubmits and other development builds, but not for a release: after a security update, the release would contain the RPM change but not the fix. Today this can't happen: releases are still built with Bazel, which builds the images straight from the RPMs in `rpms.json`, without base images. Releases switch to the container build only after these checks are in place:
+
+- **Fingerprint**: when `push-base-images.sh` updates the pins, it also records in `BASE_IMAGE_VERSIONS` a fingerprint of the inputs the images were built from, a SHA-256 hash of the files whose changes trigger the postsubmit. It is recorded per CentOS Stream, and only by a push of all of that stream's base images for all architectures. `hack/rpm-base-images/verify-base-images.sh` recomputes the hash from the checkout and fails if a stream's recorded fingerprint differs from it, which means that stream's pinned images were not built from the current inputs. It needs no registry access.
+- **Releases**: `release-tool` in project-infra runs the check before it creates a tag, and `automation/release.sh` runs it again before it builds anything, so a release waits for the digest PR instead of shipping stale base images.
+- **Superseded digest PRs**: the check is a required presubmit for PRs that change `BASE_IMAGE_VERSIONS`, so a digest PR built from older inputs than its base branch can't merge. The publish job keeps one digest PR per branch, because `git-pr.sh` reuses its own open PR, so newer digests replace older ones. A run whose inputs no longer match the branch head leaves the PR to the newer run.
+- **Failed publication**: a periodic run of the publish job on each branch publishes again when the pins are stale and no open digest PR has the current fingerprint. Otherwise it does nothing.
 
 ### Phase 2: Build caching and Bazel removal in fork (Beta)
 
@@ -124,7 +150,8 @@ Without caching, the non-Bazel build path is functional but slower (~2x). This p
 - **Go build cache**: Back up and restore `GOCACHE` in CI for incremental compilation
 - **Go test cache**: GCS-backed test cache, keyed per architecture (amd64/arm64/s390x). Periodic jobs run the full test suite hourly and upload the cache to GCS. Presubmit jobs restore this shared cache before running tests, significantly reducing wall-clock time when source hasn't changed. Inspired by the approach used by Kubernetes ([test-infra#16623](https://github.com/kubernetes/test-infra/pull/16623)).
 - **Container layer caching**: Leverage registry-based or local layer caching for image builds
-- **Bazel file removal in fork**: Remove all `BUILD.bazel` files, `WORKSPACE`, `.bazelrc`, and Bazel-related tooling in the fork for testing purposes. The main repo still retains Bazel files since Bazel-based builds continue to run until GA.
+- **Build inputs out of Bazel files**: the non-Bazel build still reads the RPM trees and cross-compilation library lists from `rpm/BUILD.bazel`, and image digests and downloads (such as the distroless base, the libguestfs appliance and the container disks) from `MODULE.bazel` and `images/virt-template/deps.bzl`. These move to plain files that the build scripts read and that `hack/rpm-deps.sh`, the bump scripts and the bots write. Until GA, main keeps the Bazel files as well: the same tools write both, and a check fails when they differ. The base image triggers and the fingerprint then cover the new files.
+- **Bazel file removal in fork**: Once the build inputs have moved, remove all `BUILD.bazel` files, `MODULE.bazel`, `.bazelrc`, and Bazel-related tooling in the fork for testing purposes. The main repo still retains Bazel files since Bazel-based builds continue to run until GA.
 
 ### Phase 3: Stability and full migration (GA)
 
@@ -163,26 +190,35 @@ Backporting to older release branches that still use Bazel is expected to work w
 - 2026-06-30: Initial draft PR to decouple base image build [#18286](https://github.com/kubevirt/kubevirt/pull/18286)
 - 2026-07-21: Exploring bazeldnf standalone (without Bazel) for RPM dependency management [kubevirt#18534](https://github.com/kubevirt/kubevirt/pull/18534)
 - 2026-07-30: GCS-backed Go test cache for unit tests [kubevirt#18645](https://github.com/kubevirt/kubevirt/pull/18645), [project-infra#5337](https://github.com/kubevirt/project-infra/pull/5337)
+- 2026-08-31: The [kubevirt/kubevirt-no-bazel](https://github.com/kubevirt/kubevirt-no-bazel) fork is created [project-infra#5404](https://github.com/kubevirt/project-infra/pull/5404), with its own presubmits from 2026-09-17 [project-infra#5405](https://github.com/kubevirt/project-infra/pull/5405)
+- 2026-09-30: `KUBEVIRT_NO_BAZEL` is replaced by `KUBEVIRT_USE_BAZEL`, which selects the Bazel build [kubevirt-no-bazel#2](https://github.com/kubevirt/kubevirt-no-bazel/pull/2)
+- 2026-10-13: RPM dependencies are resolved with bazeldnf standalone [kubevirt-no-bazel#4](https://github.com/kubevirt/kubevirt-no-bazel/pull/4), checked by presubmits [project-infra#5486](https://github.com/kubevirt/project-infra/pull/5486)
+- 2026-11-03: The fork's presubmits cover the storage, network, operator, monitoring, compute-serial and compute-migrations e2e lanes [project-infra#5556](https://github.com/kubevirt/project-infra/pull/5556)
+- 2026-11-13: The images are built with Containerfiles, and `make cluster-sync` uses the container build by default [kubevirt-no-bazel#8](https://github.com/kubevirt/kubevirt-no-bazel/pull/8). The proofs of concept [kubevirt#18286](https://github.com/kubevirt/kubevirt/pull/18286) and [kubevirt#18534](https://github.com/kubevirt/kubevirt/pull/18534) are closed.
+- 2026-12-03: The fork is synced with kubevirt/kubevirt main, including Bazel 9 and bzlmod [kubevirt-no-bazel#10](https://github.com/kubevirt/kubevirt-no-bazel/pull/10), and gets an s390x e2e lane [project-infra#5533](https://github.com/kubevirt/project-infra/pull/5533)
 
 ## Graduation Requirements
 
 ### Alpha
-- [ ] Base images (RPM-dependent) decoupled and built via Containerfiles
-- [ ] RPM dependency resolution no longer requires Bazel
-- [ ] All KubeVirt component images buildable via Containerfiles (including cross-compilation for CGO and C components)
-- [ ] Non-Bazel path for functional tests demonstrated and validated
-- [ ] Non-Bazel path for unit tests demonstrated and validated
-- [ ] All existing e2e tests pass with Containerfile-built images
-- [ ] Multi-arch support (amd64, arm64, s390x) verified with new build path
+Checked items are done in the [kubevirt-no-bazel](https://github.com/kubevirt/kubevirt-no-bazel) fork; upstreaming them to main is the last item.
+- [x] Base images (RPM-dependent) decoupled and built via Containerfiles ([kubevirt-no-bazel#8](https://github.com/kubevirt/kubevirt-no-bazel/pull/8))
+- [x] RPM dependency resolution no longer requires Bazel ([kubevirt-no-bazel#4](https://github.com/kubevirt/kubevirt-no-bazel/pull/4))
+- [x] All KubeVirt component images buildable via Containerfiles (including cross-compilation for CGO and C components) ([kubevirt-no-bazel#8](https://github.com/kubevirt/kubevirt-no-bazel/pull/8), [kubevirt-no-bazel#10](https://github.com/kubevirt/kubevirt-no-bazel/pull/10))
+- [x] Non-Bazel path for functional tests demonstrated and validated (the fork's e2e lanes build the functional tests with Go, [kubevirt-no-bazel#8](https://github.com/kubevirt/kubevirt-no-bazel/pull/8))
+- [x] Non-Bazel path for unit tests demonstrated and validated (`make go-test`, already in main: [kubevirt#18645](https://github.com/kubevirt/kubevirt/pull/18645))
+- [ ] All existing e2e tests pass with Containerfile-built images (the fork's sig-compute, sig-compute-serial, sig-compute-migrations, sig-storage, sig-network, sig-operator, sig-monitoring, arm64 and s390x lanes pass; still missing: the k8s-1.37 lanes, which need CentOS Stream 10 base images, and the lanes on special hardware)
+- [x] Multi-arch support (amd64, arm64, s390x) verified with new build path (the fork's amd64, arm64 and s390x e2e lanes)
+- [ ] Alpha changes upstreamed from the fork to main
 
 ### Beta
 - [ ] Build caching implemented and validated in CI (container layer caching, `GOCACHE`, GCS-backed test cache)
 - [ ] Dependency fetch resilience validated:
 - [ ] Go module vendoring verified (`-mod=vendor`, `GOPROXY=off` — no network fetch at build time)
 - [ ] RPM downloads use existing GCS mirror (`gs://builddeps`) with fallback to upstream mirrors
-- [ ] Base images pinned by digest in all Containerfiles
+- [ ] Base images pinned by digest in `BASE_IMAGE_VERSIONS`
+- [ ] Build inputs moved out of Bazel files (RPM trees, image and download pins)
 - [ ] Bazel files removed in fork for testing
-- [ ] Alpha and Beta changes upstreamed from fork to main
+- [ ] Beta changes upstreamed from fork to main
 - [ ] Documentation updated for contributors
 
 #### On-By-Default Readiness
@@ -207,7 +243,8 @@ The non-Bazel build path is validated and upstreamed to main with caching in pla
   - `pull-kubevirt-prom-rules-verify`
   - `pull-kubevirt-e2e-*` (all e2e jobs use `make bazel-build` for image builds)
   - Note: Release branch jobs are not modified
-- [ ] All `BUILD.bazel`, `WORKSPACE`, and Bazel-related files removed from main repository
+- [ ] Release builds use the container build, with the checks from [Stale base images](#stale-base-images)
+- [ ] All `BUILD.bazel`, `MODULE.bazel`, and Bazel-related files removed from main repository
 - [ ] `bazel-*` Make targets removed
 - [ ] Dependabot/renovatebot enabled for automated dependency updates
 - [ ] Standard Go tooling (`go mod`, `go vet`, `golangci-lint`) works without workarounds
