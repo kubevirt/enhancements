@@ -10,6 +10,7 @@ Owners:
 
 - This VEP targets alpha for version: v1.9. 
 - This VEP targets alpha 2 for version: v1.10.
+- This VEP targets alpha 3 for version: v1.11.
 - This VEP targets beta for version:
 - This VEP targets GA for version:
 
@@ -35,6 +36,7 @@ Items marked with (R) are required *prior to targeting to a milestone / release*
   - [The Launcher Hook](#the-launcher-hook)
     - [Launcher hook modes](#launcher-hook-modes)
     - [Guest Definition Hook](#guest-definition-hook)
+    - [CEL list merge](#cel-list-merge)
     - [PreBoot Hook](#preboot-hook)
     - [PreMigrationSource Hook](#premigrationsource-hook)
     - [Launcher hook points](#launcher-hook-points)
@@ -62,6 +64,7 @@ Items marked with (R) are required *prior to targeting to a milestone / release*
 - [Graduation Requirements](#graduation-requirements)
   - [Alpha](#alpha)
   - [Alpha 2 (v1.10)](#alpha-2-v110)
+  - [Alpha 3 (v1.11)](#alpha-3-v111)
   - [Beta](#beta)
   - [GA](#ga)
 
@@ -192,6 +195,59 @@ hooks operate on the complete, fully-expanded libvirtxml `Domain` struct, transl
 The guest definition hook fires right after the domain XML is generated but before it's handed to libvirt,
 both at boot and on a live migration target.
 More guest-definition hook points may be added if needed.
+
+#### CEL list merge
+
+**Background:** A CEL mutation returns a sparse `Domain`. The fields it sets are deep-merged into the current domain,
+but a list it sets replaces the existing list, so changing a single list element is destructive. For example, KubeVirt
+fills the guest's SMBIOS system information (the manufacturer, serial number, UUID, etc. that the guest sees) as a
+list of entries. To change only the manufacturer, a plugin has to rebuild the whole `SysInfo` list from `domainSpec`,
+copying every block and entry that should stay and handling a domain that has no SMBIOS block yet:
+
+```
+Domain{
+  OS: DomainOS{SMBios: DomainSMBios{Mode: "sysinfo"}},
+  SysInfo: domainSpec.SysInfo.map(block, has(block.SMBIOS)
+    ? DomainSysInfo{
+        FWCfg: block.FWCfg,
+        SMBIOS: has(block.SMBIOS.Chassis)
+          ? DomainSysInfoSMBIOS{
+              Chassis: block.SMBIOS.Chassis,
+              System: DomainSysInfoSystem{Entry: block.SMBIOS.System.Entry.filter(entry, entry.Name != "manufacturer") + [DomainSysInfoEntry{Name: "manufacturer", Value: vmi.Annotations["smbios.kubevirt.io/manufacturer"]}]}
+            }
+          : DomainSysInfoSMBIOS{
+              System: DomainSysInfoSystem{Entry: block.SMBIOS.System.Entry.filter(entry, entry.Name != "manufacturer") + [DomainSysInfoEntry{Name: "manufacturer", Value: vmi.Annotations["smbios.kubevirt.io/manufacturer"]}]}
+            }
+      }
+    : block)
+  + (domainSpec.SysInfo.all(block, !has(block.SMBIOS))
+    ? [DomainSysInfo{SMBIOS: DomainSysInfoSMBIOS{System: DomainSysInfoSystem{Entry: [DomainSysInfoEntry{Name: "manufacturer", Value: vmi.Annotations["smbios.kubevirt.io/manufacturer"]}]}}}]
+    : [])
+}
+```
+
+This is verbose and error-prone, and the same applies to any list in the domain, such as disks or interfaces.
+
+**Design:** Starting with Alpha 3, a list in a CEL mutation can carry a directive, with the element identity declared
+by the plugin author as a key expression (in the style of CEL's `sortBy`):
+
+| Form | Semantics |
+|------|-----------|
+| `[...]` | Replace the existing list (unchanged). |
+| `[...].mergeBy(e, key)` | Merge each listed element into the existing element with the same key, or append it if there is none. Other existing elements are kept, in order. |
+| `[...].removeBy(e, key)` | Remove the existing element with the same key as each listed element. |
+| `[...].append()` | Append the listed elements to the existing list. |
+
+With directives, the same mutation only names the entry it changes and how to match it:
+
+```
+Domain{
+  OS: DomainOS{SMBios: DomainSMBios{Mode: "sysinfo"}},
+  SysInfo: [DomainSysInfo{SMBIOS: DomainSysInfoSMBIOS{System: DomainSysInfoSystem{
+    Entry: [DomainSysInfoEntry{Name: "manufacturer", Value: vmi.Annotations["smbios.kubevirt.io/manufacturer"]}].mergeBy(e, e.Name)
+  }}}].mergeBy(s, has(s.SMBIOS))
+}
+```
 
 #### PreBoot Hook
 
@@ -656,6 +712,11 @@ Alpha
 - [x] `preMigrationSource` launcher hook is functional: sidecar can modify migration flags and parameters.
 - [x] New gRPC service and protobuf messages for `preBoot` and `preMigrationSource` hooks.
 - [x] Functional tests covering `preBoot` and `preMigrationSource` hook points.
+
+### Alpha 3 (v1.11)
+
+- [ ] CEL `guestDefinition` mutations support the `mergeBy`, `removeBy` and `append()` list directives, and misuse is rejected at plugin admission.
+- [ ] Unit tests for the merge rules and a functional test for the SMBIOS example.
 
 ### Beta
 
