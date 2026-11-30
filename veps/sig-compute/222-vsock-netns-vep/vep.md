@@ -78,8 +78,8 @@ via a gRPC service (`System.CABundle`) that runs permanently on each node to
 deliver CA certificates to guests.
 
 With kernel-level VSOCK namespace support, the network namespace itself becomes
-the trust boundary, making the global CID allocator unnecessary on nodes
-running in `local` mode and providing stronger isolation by default. The TLS
+the trust boundary, so isolation no longer depends on CIDs being unique on
+nodes running in `local` mode, providing stronger isolation by default. The TLS
 identity verification remains valuable as an additional layer - proving the
 peer is `virt-handler` - but no longer needs to run permanently on the host
 for `local`-mode Pods.
@@ -196,13 +196,19 @@ The dynamic CID allocator in `virt-controller` and the `VSOCKCID` field in
 the cluster level, it cannot distinguish between node modes and must continue
 allocating unique CIDs for all VMs.
 
-On `local`-mode nodes, `virt-launcher` reads its own `ns_mode`, ignores the
-allocated CID, and substitutes a fixed CID (e.g. `3`, the minimum valid guest
-CID) in the libvirt domain XML, since each network namespace has its own CID
-space. On `global`-mode nodes, the allocated CID is used as before.
+`virt-launcher` uses the allocated CID in the libvirt domain XML on both
+`local`-mode and `global`-mode nodes. In `local` mode the CID only needs to be
+unique within the Pod network namespace.
 
-If `global` mode support is dropped at GA, the dynamic CID allocator can be
-removed at that point.
+Using the same CID in both modes keeps the guest-visible CID stable across
+live migrations between nodes in different modes, which is expected while
+nodes are switched to `local` mode one by one.
+
+If `global` mode support is dropped at GA, the allocator is removed and
+`virt-launcher` uses CID `3` when `VSOCKCID` is unset. `VSOCKCID` is no
+longer set on new VMIs and is dropped, following the CRD field deprecation
+policy, once no running VM uses it. If `global` mode is retained, nothing
+changes.
 
 ### Change 3: Namespace-aware VSOCK dialing
 
@@ -210,18 +216,21 @@ With `local` mode, `virt-handler` can no longer dial VSOCK from the host
 network namespace. Instead, it enters the Pod's network namespace before
 dialing. In `global` mode, entering the Pod namespace before dialing is
 harmless - the socket remains reachable. The dial path enters the Pod
-namespace unconditionally and reads the Pod's `ns_mode` to determine the
-CID. This also handles upgrade scenarios where stale Pods retain `global`
-mode on a node that has since been configured for `local` mode:
+namespace unconditionally and dials the CID used by `virt-launcher` (see
+Change 2). This also handles upgrade scenarios where
+stale Pods retain `global` mode on a node that has since been configured for
+`local` mode:
 
 1. Use the existing `podIsolationDetector` to discover the `virt-launcher`
    Pod's PID
 2. Enter the Pod's network namespace using the existing `netns.New(pid).Do()`
    pattern
-3. Read `/proc/sys/net/vsock/ns_mode` inside the namespace. If the Pod's
-   `ns_mode` is `local`, use the fixed CID; if `global`, use
-   `vmi.Status.VSOCKCID`
-4. Call `vsock.Dial(cid, port)` inside the network namespace
+3. Call `vsock.Dial(cid, port)` inside the network namespace, where `cid` is
+   `vmi.Status.VSOCKCID` if it is set and `3` otherwise
+4. If the dial fails, the Pod's `ns_mode` is `local` and `cid` is not `3`,
+   call `vsock.Dial(3, port)` once. This keeps VMs reachable that were started
+   with the fixed CID `3` by v1.10.0 (see Upgrade). It is safe because only the
+   VM of this Pod is reachable in a `local`-mode network namespace.
 5. Return the connection
 
 This change applies to all VSOCK connections regardless of TLS. For plain
@@ -304,8 +313,16 @@ role and leave system-level tuning to the right tools.
 
 The `VSOCKCID` field in `VirtualMachineInstanceStatus` could be removed if
 `global` mode is dropped at GA, since the CID would be fixed. This was
-rejected because removing a field from the API is a breaking change. Keeping
-the field is harmless and preserves API compatibility.
+rejected because removing a field from the API is a breaking change. The
+field is deprecated and left unset for new VMs instead (see Change 2).
+
+### Fixed CID in `local` mode
+
+`virt-launcher` could use a fixed CID (e.g. `3`) on `local`-mode nodes and
+the allocated CID on `global`-mode nodes. This was the initial design shipped
+in v1.10.0. It breaks VSOCK after live migrations between nodes in different
+modes, since the domain XML and with it the guest-visible CID is migrated
+unchanged, while the dialed CID depends on the target node's mode.
 
 ### Require `local` mode from the start
 
@@ -358,6 +375,17 @@ in the KubeVirt CR), they retain their inherited mode and dynamically-assigned
 CIDs. The namespace-aware dial (Change 3) handles both modes, since entering
 a global-mode network namespace before dialing is harmless.
 
+VMs started on `local`-mode nodes with v1.10 use the fixed CID `3` instead
+of the allocated CID (see Alternatives). They keep this CID until restarted:
+
+- On `local`-mode nodes they stay reachable through the dial fallback
+  (Change 3, step 4).
+- After a live migration to a `global`-mode node they are not reachable, as
+  in v1.10.
+
+Restarting these VMs makes them use the allocated CID. This is communicated
+in the release notes.
+
 ### Rollback
 
 Since `virt-handler` does not modify the sysctl, rollback does not require
@@ -365,6 +393,10 @@ node reboots. The old `virt-handler` dials VSOCK from the host network
 namespace, which cannot reach into local-mode namespaces. If `local` mode was
 configured, the administrator must reboot nodes to reset the sysctl back to
 `global` (it is write-once) before the old VSOCK behavior works again.
+
+After a rollback to v1.10.0, VMs started on `local`-mode nodes by a newer
+version use their allocated CID, which v1.10.0 does not dial. They are
+unreachable until restarted.
 
 The old `virt-operator` reconciles the default ClusterRoles and removes the
 `virtualmachineinstances/vsock` grant from `admin` and `edit`.
@@ -382,7 +414,8 @@ release notes for the preceding beta releases.
 ## Functional Testing Approach
 
 - **Unit tests**: Mock `netns.Do()` and `vsock.Dial()` to verify namespace-aware
-  dialing logic; test sysctl detection with mock filesystem
+  dialing logic, including the fallback to CID `3` in `local` mode (Change 3,
+  step 4); test sysctl detection with mock filesystem
 - **Functional tests**: VM with VSOCK enabled - verify VSOCK connectivity
   through the API works end-to-end
 - **Isolation test**: Verify that a process outside a VM's Pod network namespace
@@ -391,6 +424,8 @@ release notes for the preceding beta releases.
   `child_ns_mode` support (global mode fallback)
 - **RBAC test**: Update `tests/access_test.go` to verify `admin` and `edit` can
   `get` the VSOCK subresource while `view`, `migrate` and `default` cannot
+- **Mixed mode migration test**: Verify that VSOCK keeps working after live
+  migrations from a `global`-mode node to a `local`-mode node and vice versa
 - **Existing tests**: Run `tests/vmi_vsock_test.go` to ensure no regressions
 
 ## Implementation History
@@ -398,6 +433,8 @@ release notes for the preceding beta releases.
 - VSOCK support was originally introduced in KubeVirt v0.59.0 as a community
   proposal ([kubevirt/community#191](https://github.com/kubevirt/community/pull/191)),
   before the VEP process existed
+- v1.10.0 graduated VSOCK to Beta with namespace confinement, using a fixed
+  CID in `local` mode
 
 ## Graduation Requirements
 
@@ -421,8 +458,8 @@ confinement support as part of the graduation:
 
 - [ ] `virt-handler` logs `child_ns_mode` at startup and handles both modes
   at runtime
-- [ ] Fixed CID used in `local` mode, dynamically-allocated CID in `global`
-  mode
+- [ ] Dynamically-allocated CID used in both `local` and `global` mode
+  (backported to v1.10.z)
 - [ ] VSOCK REST proxy enters Pod network namespace before dialing
   (unconditionally, both modes)
 - [ ] gRPC CA service on-demand per-Pod-namespace in `local` mode; permanent
@@ -449,7 +486,10 @@ confinement support as part of the graduation:
 - [ ] Decide whether to require `local` mode or retain `global` mode support,
   based on beta feedback
 - [ ] If `global` mode is removed: `virt-handler` requires
-  `child_ns_mode = local`, dynamic CID allocator removed, permanent
+  `child_ns_mode = local`, dynamic CID allocator removed, fixed CID `3` used
+  when `VSOCKCID` is unset, `VSOCKCID` deprecated, permanent
   `System.CABundle` gRPC service removed, `global` mode code paths removed
+- [ ] Dial fallback to the fixed CID `3` for VMs started by v1.10 removed
+  once v1.10 is out of support
 - [ ] Stable across multiple releases
 - [ ] No reported regressions in VSOCK connectivity
