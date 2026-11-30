@@ -50,7 +50,7 @@ Both `virt-handler` and the plugin mount it through `hostPath`. `virt-handler` l
 
 | RPC | Purpose |
 | --- | --- |
-| `GetInfo` | Return stack identity, supported RPC API versions, and required hypervisor device. |
+| `GetInfo` | Return stack identity, supported RPC API versions, and required launcher devices. |
 | `AdjustVMIResources` | Apply backend-specific VM resource adjustments. |
 | `HandleHousekeepingResources` | Configure supporting VM processes and threads. |
 | `GetNodeLabels` | Return opaque node-label key/value pairs. |
@@ -69,10 +69,33 @@ failures and reports errors on affected VMIs. Repeated resource and housekeeping
 
 **Arguments:** None; this is the initial call before API version negotiation.
 
-**Returns:** Virtualization Stack name, supported runtime API versions, and
-the required hypervisor device (e.g., `/dev/mshv`).
+**Returns:** Virtualization Stack name, supported runtime API versions, and a
+non-empty `devices` list describing the `/dev/` devices required by launchers.
+Each entry contains:
 
-**Runtime behavior:** Report the plugin virtualization stack's name. Core checks this against the registration and negotiates a version before invoking the other RPCs. Device registration remains core's responsibility.
+| Field | Meaning |
+| --- | --- |
+| `resourceName` | Fully qualified Kubernetes extended-resource name used by the device plugin and launcher resource requests. |
+| `path` | Absolute host device path under `/dev/`, exposed at the same path in the launcher. |
+| `permissions` | Required device access, using device-plugin permissions such as `rw`. |
+
+For example, a Cloud Hypervisor stack requiring userfaultfd access reports:
+
+```yaml
+devices:
+  - resourceName: devices.kubevirt.io/mshv
+    path: /dev/mshv
+    permissions: rw
+  - resourceName: devices.kubevirt.io/userfaultfd
+    path: /dev/userfaultfd
+    permissions: rw
+```
+
+**Runtime behavior:** Report the plugin virtualization stack's name and required
+devices. Core checks the identity against the registration and negotiates a
+version before invoking the other RPCs. Core validates device paths, resource
+names, and permissions and rejects duplicate resource names. Device registration
+remains core's responsibility.
 
 #### `AdjustVMIResources`
 
@@ -158,22 +181,33 @@ Core applies them, tracks ownership,
 and removes stale labels. The runtime does not write Kubernetes node labels or
 provide core's host topology.
 
-### Node Labels and Hypervisor device
+### Node Labels and Launcher Devices
 
 Node labels are opaque to core. The `virt-runtime` and `virt-controller`'s launcher rendering plugins agree on
 the labels and matching launcher node selectors. Core `virt-handlers checks Kubernetes label
 syntax, tracks labels it applies, and removes stale plugin-owned labels without
 overwriting labels owned by another component. Each plugin's labels will have it's name as a prefix so that in the future when multiple plugins on same node/cluster are considered, they don't collide with each other.
 
-Core remains the sole kubelet device-plugin registrar for hypervisor
-device reported by `GetInfo`. It sets up a custom device plugin (like today) for the hypervisor device reported by the `virt-runtime` plugin. Every runtime plugin must report a hypervisor device; device-less plugins are
-not supported.
+Core remains the sole kubelet device-plugin registrar for the devices reported
+by `GetInfo`. It initializes and registers a device plugin for each entry, using
+the reported resource name, path, and permissions. The list includes both the
+hypervisor device and any additional required devices, such as `/dev/userfaultfd`.
+
+The runtime and launcher-rendering plugins agree on these resource names. The
+rendering plugin requests one unit of every required device resource for the
+launcher container; kubelet and the container runtime provide the device nodes
+and device access rules through device-plugin allocation, not just hostPath mounts.
+
+Core also seeds the launcher's cgroup device-rule cache with every device reported
+by `GetInfo`, resolving its type and major/minor numbers from the launcher
+filesystem. Required access is preserved across later cgroup updates, including
+block-volume hotplug.
 
 ### Node scheduling readiness
 
 Virt Handler core advertises node readiness only
 after the handshake/API negotiation succeeds, the plugin's node labels are
-applied, and the device plugin for its reported hypervisor device has started
+applied, and all device plugins for its reported launcher devices have started
 and registered with kubelet. Kubelet publishes device capacity; core does not
 wait for an exact capacity value before advertising readiness.
 
@@ -184,6 +218,8 @@ launcher implementations use UID/GID 107; this is a shared convention, not a
 QEMU requirement. The handler's existing `qemu` account lookup remains compatible
 with that identity. Configurable launcher ownership is follow-up work, not a
 prerequisite for the runtime plugin interface.
+Core applies these ownership conventions to every device reported by `GetInfo`,
+so that non-root launchers can use all allocated devices.
 
 ### Node topology
 
@@ -326,11 +362,11 @@ socket-path convention.
 6. **Discover and negotiate.** Each handler observes the registration, connects
    locally, calls `GetInfo`, and chooses a compatible API version.
 7. **Prepare the node.** The handler calls `GetNodeLabels`, applies labels,
-   starts and registers the hypervisor device plugin using `GetInfo`, and
+   starts and registers a device plugin for every device returned by `GetInfo`, and
    discovers host topology directly. It then advertises that stack's readiness.
 8. **Create a VMI.** The `virt-controller` uses the launcher-rendering
    controller plugin to render a launcher pod with stack availability selectors
-   and the required device resource.
+   and requests for all required device resources.
 9. **Invoke the runtime.** During VMI reconciliation, the handler calls the
    runtime's resource and housekeeping RPCs. The plugin performs
    the operations and returns their results.
@@ -349,10 +385,12 @@ socket-path convention.
    Add socket mounts, connection handling, and API negotiation to `virt-handler`.
 4. Route resource and housekeeping calls using each VMI's resolved stack;
    preserve compatibility with the launcher Command and Notify APIs.
-5. Add opaque-label ownership, hypervisor device registration, and
+5. Add opaque-label ownership, device-list discovery and registration, and
    virtualization-stack readiness after the handshake, label application, and
-   device-plugin startup.
-   Coordinate per-VMI node selector assignment and scheduling with the controller VEP.
+   startup of all required device plugins. Apply launcher device ownership to
+   every reported device and preserve shared-device logical allocation.
+   Coordinate launcher requests for all required device resources, per-VMI node
+   selector assignment, and scheduling with the controller VEP.
 6. Extend `SyncMigrationTarget` responses with ready migration endpoints and
    add named port mappings. Reuse core TLS proxies with the shared source socket
    convention, retaining compatibility with legacy built-in launchers.
@@ -382,3 +420,5 @@ Follow-up details:
 
 1. Should the Virt-Runtime Plugin expose supported capabilities/functions through which the virt-handler core can determine if the plugin is supported ?
 2. All plugins for virtualization stack, i.e., Virt Controller's plugin, Virt Runtime plugin and Virt Launcher are implemented by the same Plugin authors. They are responsible for maintaining any shared volume between the Virt Runtime pod and the Virt Launcher, which might be needed for any out-of-band management of the running VM process for specific virtualization stacks.
+3. Are the proposed hook points - `AdjustVMIResources` and `HandleHousekeepingResources` adequate for any alternate virtualization stack?
+   Answer: We believe so. Based on our research into Cloud Hypervisor, OpenVMM, and the existing QEMU/Libvirt stack, including KVM- and MSHV-backed configurations where supported, the two proposed RPCs— AdjustVMIResources and HandleHousekeepingResources —cover the privileged operations on virtualization-stack components identified for existing KubeVirt VMI features. The runtime plugin can apply these operations to whichever VMM processes, supporting daemons, workers, or threads its stack uses. The launcher retains ownership of its internal state and component lifecycle, coordinating with its runtime plugin when necessary. We have not identified a requirement for an additional privileged component-lifecycle hook in the stacks examined.
