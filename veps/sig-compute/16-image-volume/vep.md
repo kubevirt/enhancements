@@ -181,8 +181,11 @@ include scenarios involving custom kernel boot / initrd and containerdisk.
 - Remove the code in virt-handler that handles the bind mount for pods without ImageVolume, as no more pods use the
   old containerDisk method.
 - Remove the `--image-volume` flag from virt-launcher.
+- Update the user guide: document the ImageVolume prerequisites (Kubernetes and container runtime versions) and
+  using OCI artifacts as containerDisks.
 
 ### Post-GA
 - Remove all code for the old method in virt-handler, virt-controller, and virt-launcher, but continue supporting the
   old virt-launchers in virt-handler.
 - Remove any remaining code for the old method in virt-handler once it is safe from upgrade perspective.
+  Tracked in [kubevirt/kubevirt#20135](https://github.com/kubevirt/kubevirt/issues/20135) as a v1.13 release blocker.
