@@ -97,6 +97,10 @@ version before invoking the other RPCs. Core validates device paths, resource
 names, and permissions and rejects duplicate resource names. Device registration
 remains core's responsibility.
 
+Success also guarantees that this runtime instance has published the topology
+XML described below. Until publication completes, `GetInfo` returns a retryable
+not-ready error.
+
 #### `AdjustVMIResources`
 
 **Arguments:**
@@ -178,8 +182,8 @@ current state. A stack-agnostic replacement for Domain is outside this VEP.
 
 **Runtime behavior:** Discover the stack's local capabilities and generate the node labels.
 Core applies them, tracks ownership,
-and removes stale labels. The runtime does not write Kubernetes node labels or
-provide core's host topology.
+and removes stale labels. The runtime does not write Kubernetes node labels.
+It supplies host topology separately in the capabilities XML format below.
 
 ### Node Labels and Launcher Devices
 
@@ -206,7 +210,7 @@ block-volume hotplug.
 ### Node scheduling readiness
 
 Virt Handler core advertises node readiness only
-after the handshake/API negotiation succeeds, the plugin's node labels are
+after the handshake/API negotiation succeeds, topology is loaded successfully, the plugin's node labels are
 applied, and all device plugins for its reported launcher devices have started
 and registered with kubelet. Kubelet publishes device capacity; core does not
 wait for an exact capacity value before advertising readiness.
@@ -223,10 +227,32 @@ so that non-root launchers can use all allocated devices.
 
 ### Node topology
 
-Handler core discovers host topology directly from Linux sysfs, independently
-of the selected stack. It supplies NUMA nodes, memory, hugepage information,
-node distances, and CPU topology through the existing launcher Command API.
-Libvirt capability XML is no longer the source of this topology.
+The runtime plugin produces host topology in the existing Libvirt capabilities
+XML format, as shown in the below example skeleton:
+
+```xml
+<capabilities>
+  <host>
+    <topology>
+      <cells num="1">
+        <cell id="0">
+          <!-- Memory, page sizes/counts, distances, and CPUs go here. -->
+        </cell>
+      </cells>
+    </topology>
+  </host>
+</capabilities>
+```
+
+Virt-Handler core retains the logic of parsing the node topology via functions like
+`libvirtxml.Caps.Unmarshal` and `capabilitiesToTopology`. As usual, it then forwards 
+the converted topology through the existing launcher Command API.
+
+The runtime DaemonSet and handler share a hostPath directory mounted at
+`/var/lib/kubevirt-node-labeller/`. The runtime writes `capabilities.xml` to a
+file in that directory before returning a successful `GetInfo`. On startup,
+handler waits for successful discovery/API negotiation, then reads
+and parses this file before initializing the various controllers, like `VirtualMachineController` and `MigrationTargetController`.
 
 ### Guest-agent status
 
@@ -360,10 +386,12 @@ socket-path convention.
    `PluggableVirtualizationStack` enabled. The operator installs core and gives handler registration read/watch
    access and the shared socket mount.
 6. **Discover and negotiate.** Each handler observes the registration, connects
-   locally, calls `GetInfo`, and chooses a compatible API version.
+   locally, retries `GetInfo` until topology publication completes, and chooses
+   a compatible API version. It then loads topology before initializing
+   VM and Migration Target controllers.
 7. **Prepare the node.** The handler calls `GetNodeLabels`, applies labels,
-   starts and registers a device plugin for every device returned by `GetInfo`, and
-   discovers host topology directly. It then advertises that stack's readiness.
+   starts and registers a device plugin for every device returned by `GetInfo`.
+   It then advertises that stack's readiness.
 8. **Create a VMI.** The `virt-controller` uses the launcher-rendering
    controller plugin to render a launcher pod with stack availability selectors
    and requests for all required device resources.
@@ -397,9 +425,11 @@ socket-path convention.
 7. Move guest-agent connection and support checks into the launcher, extend
    `GetGuestInfo`, and update its callers and generated schemas. Preserve
    legacy-launcher behavior and use connection events where available.
-8. Replace Libvirt-derived node topology with direct core discovery, preserving
-   the topology fields sent to launchers. Keep Libvirt capability consumption
-   confined to the default node labeller.
+8. Obtain plugin-provided host topology in Libvirt capabilities XML format,
+   retaining the existing parser, topology conversion, and launcher API fields.
+   Add the shared topology mount, publication before `GetInfo` success,
+   and handler startup retries before topology-dependent controller initialization.
+   Keep backend-specific label capability consumption in the default node labeller.
 9. Document console and ownership requirements. Add `GetVmmVersion` across the
    Command API, launchers, and downward metrics reporter, with legacy RPC
    fallback and dual-method support in new Libvirt launchers.
