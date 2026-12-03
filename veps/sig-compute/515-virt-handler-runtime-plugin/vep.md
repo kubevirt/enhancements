@@ -1,5 +1,49 @@
 # VEP #515: Virt-Handler Runtime Plugin
 
+## Overview
+
+KubeVirt is undergoing an effort to decouple its virtualization-agnostic orchestration logic
+from the underlying virtualization layer, which is covered by [VEP 82](https://github.com/kubevirt/enhancements/pull/311). Although a vast majority of the interaction with the virtualization layer is encapsulated in the `virt-launcher`, the `virt-handler` (being a node-level and a privileged component) is incharge of some operations that depend on the virtualization layer. As of today, the `virt-handler` logic is tightly coupled with the Libvirt/QEMU based virtualization stack. This VEP proposes a plugin framework for allowing cluster-admins (wanting to use alternative virtualization stacks) to provide their own implementations of these virtualization-oriented operations to the virt-handler core out-of-tree.
+
+## Motivation
+
+Alternative virtualization stacks such as Cloud-Hypervisor need privileged node operations whose implementation differ from Libvirt/QEMU, such as right-sizing memlock limit for the CloudHypervisor process. Today, these operations are built into `virt-handler` and hardcoded to assume Libvirt/QEMU, so a launcher plugin alone is not enough.
+
+This proposal allows stack-specific node operations to be implemented out of tree.
+
+## Goals
+
+- Apply plugin-provided virtualization devices (e.g., `/dev/mshv`), node labels, resource adjustments, and housekeeping.
+- Keep virtualization-stack-specific process and thread management out of `virt-handler` core.
+- Preserve existing behavior for the default Libvirt/QEMU stack in-tree.
+
+## Non-Goals
+
+- Replace the launcher Command and Notify APIs or move VM lifecycle management into the runtime plugin.
+- Create a plugin for Libvirt/QEMU functionality. The VEP proposes to keep existing logic in-tree.
+
+## Definition of Users
+
+- Plugin developer: implements and maintains an alternative virtualization stack's plugins.
+- Cluster administrator: deploys and configures trusted virtualization stack plugins.
+
+## User Stories
+
+- As a plugin developer, I want to implement stack-specific node operations without forking `virt-handler`.
+- As a cluster administrator, I want to deploy an alternative virtualization stack without rebuilding KubeVirt.
+
+## Relationship to Structured Plugins
+
+The plugin API proposed in this VEP is similar to the Node Hooks in [Structured Plugins](https://github.com/kubevirt/user-guide/blob/main/docs/cluster_admin/plugins.md). We propose to use the same gRPC over UNIX socket approach as the Structured Plugins. However, the two mechanisms differ in the following key aspect, that prevent us from simply designing the proposed plugins as yet another set of Structured Plugin Node Hooks.
+
+1. Structured Plugins' Node Hooks are meant to **add** additional functionality beyond the default logic of virt-handler. This VEP proposes hooks that would **replace** the existing virtualization-oriented functionality.
+
+2. Structured Plugins design allows multiple implementations of the same Node Hook. That is not a supported scenario for this VEP. Each plugin API RPC has a specific function and this VEP does not support multiple implementations of that function, called one after the other.
+
+3. Structured Plugins Node Hooks are meant to be called during per-VMI reconciliation loop. This VEP proposes RPCs that need to be called during node initialization.
+
+Structured Plugins are orthogonal to the proposed virt-runtime plugin in this VEP. Once the cluster-admin deploys the virt-runtime plugin to provide stack-specific functionality to virt-handler, they can still extend that functionality using Structured Plugins' Node Hooks.
+
 ## Design
 
 This follow-up to [VEP 82](../82-plugin-virtstack/vep.md) moves
