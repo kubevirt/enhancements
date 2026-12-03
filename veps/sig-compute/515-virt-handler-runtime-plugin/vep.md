@@ -5,6 +5,8 @@
 This follow-up to [VEP 82](../82-plugin-virtstack/vep.md) moves
 virtualization-stack-specific node operations by the `virt-handler` behind a runtime plugin.
 
+![alt text](image.png)
+
 ### Deployment and responsibilities
 
 **The Runtime Plugin is deployed as a privileged DaemonSet**, with one pod
