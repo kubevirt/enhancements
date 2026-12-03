@@ -10,6 +10,7 @@ Owners:
 
 - This VEP targets alpha for version: v1.9. 
 - This VEP targets alpha 2 for version: v1.10.
+- This VEP targets alpha 3 for version: v1.11.
 - This VEP targets beta for version:
 - This VEP targets GA for version:
 
@@ -35,6 +36,7 @@ Items marked with (R) are required *prior to targeting to a milestone / release*
   - [The Launcher Hook](#the-launcher-hook)
     - [Launcher hook modes](#launcher-hook-modes)
     - [Guest Definition Hook](#guest-definition-hook)
+    - [CEL list merge](#cel-list-merge)
     - [PreBoot Hook](#preboot-hook)
     - [PreMigrationSource Hook](#premigrationsource-hook)
     - [Launcher hook points](#launcher-hook-points)
@@ -48,6 +50,8 @@ Items marked with (R) are required *prior to targeting to a milestone / release*
   - [Plugin metadata](#plugin-metadata)
 - [API Examples (full version)](#api-examples-full-version)
 - [Alternatives](#alternatives)
+- [Limitations](#limitations)
+  - [Domain schema coverage](#domain-schema-coverage)
 - [Possible future enhancements](#possible-future-enhancements)
   - [Versioning and Upgrade Path](#versioning-and-upgrade-path)
   - [multi-plugin support](#multi-plugin-support)
@@ -60,6 +64,7 @@ Items marked with (R) are required *prior to targeting to a milestone / release*
 - [Graduation Requirements](#graduation-requirements)
   - [Alpha](#alpha)
   - [Alpha 2 (v1.10)](#alpha-2-v110)
+  - [Alpha 3 (v1.11)](#alpha-3-v111)
   - [Beta](#beta)
   - [GA](#ga)
 
@@ -174,7 +179,7 @@ every hook point supports it.
 **Advanced (`sidecar`)**: A sidecar container runs inside `virt-launcher`, listening on a defined socket. It is a
 gRPC server exposing one method per hook point, so a single sidecar can serve multiple hook points via
 `permittedHooks`. At each hook point, `virt-launcher` sends a request to the socket with the relevant context
-(e.g. the `DomainSpec` and a `DomainHookContext` for `GuestDefinition`).
+(e.g. the `DomainSpec` and a `SidecarContext` for `GuestDefinition`).
 
 #### Guest Definition Hook
 
@@ -185,10 +190,64 @@ Hooks will be executed after the initial `DomainSpec` generation but before the 
 
 The current KubeVirt `DomainSpec` struct only includes a subset of the fields available in the full libvirt `DomainSpec`.
 To allow the plugin complete control over the generated XML (similar to the legacy Sidecar Hook),
-it will be replaced it with the complete, fully-expanded libvirt DomainSpec struct.
+hooks operate on the complete, fully-expanded libvirtxml `Domain` struct, translated from and back to `DomainSpec`.
 
-The guest definition hook fires once, right after the domain XML is generated but before it's handed to libvirt.
+The guest definition hook fires right after the domain XML is generated but before it's handed to libvirt,
+both at boot and on a live migration target.
 More guest-definition hook points may be added if needed.
+
+#### CEL list merge
+
+**Background:** A CEL mutation returns a sparse `Domain`. The fields it sets are deep-merged into the current domain,
+but a list it sets replaces the existing list, so changing a single list element is destructive. For example, KubeVirt
+fills the guest's SMBIOS system information (the manufacturer, serial number, UUID, etc. that the guest sees) as a
+list of entries. To change only the manufacturer, a plugin has to rebuild the whole `SysInfo` list from `domainSpec`,
+copying every block and entry that should stay and handling a domain that has no SMBIOS block yet:
+
+```
+Domain{
+  OS: DomainOS{SMBios: DomainSMBios{Mode: "sysinfo"}},
+  SysInfo: domainSpec.SysInfo.map(block, has(block.SMBIOS)
+    ? DomainSysInfo{
+        FWCfg: block.FWCfg,
+        SMBIOS: has(block.SMBIOS.Chassis)
+          ? DomainSysInfoSMBIOS{
+              Chassis: block.SMBIOS.Chassis,
+              System: DomainSysInfoSystem{Entry: block.SMBIOS.System.Entry.filter(entry, entry.Name != "manufacturer") + [DomainSysInfoEntry{Name: "manufacturer", Value: vmi.Annotations["smbios.kubevirt.io/manufacturer"]}]}
+            }
+          : DomainSysInfoSMBIOS{
+              System: DomainSysInfoSystem{Entry: block.SMBIOS.System.Entry.filter(entry, entry.Name != "manufacturer") + [DomainSysInfoEntry{Name: "manufacturer", Value: vmi.Annotations["smbios.kubevirt.io/manufacturer"]}]}
+            }
+      }
+    : block)
+  + (domainSpec.SysInfo.all(block, !has(block.SMBIOS))
+    ? [DomainSysInfo{SMBIOS: DomainSysInfoSMBIOS{System: DomainSysInfoSystem{Entry: [DomainSysInfoEntry{Name: "manufacturer", Value: vmi.Annotations["smbios.kubevirt.io/manufacturer"]}]}}}]
+    : [])
+}
+```
+
+This is verbose and error-prone, and the same applies to any list in the domain, such as disks or interfaces.
+
+**Design:** Starting with Alpha 3, a list in a CEL mutation can carry a directive, with the element identity declared
+by the plugin author as a key expression (in the style of CEL's `sortBy`):
+
+| Form | Semantics |
+|------|-----------|
+| `[...]` | Replace the existing list (unchanged). |
+| `[...].mergeBy(e, key)` | Merge each listed element into the existing element with the same key, or append it if there is none. Other existing elements are kept, in order. |
+| `[...].removeBy(e, key)` | Remove the existing element with the same key as each listed element. |
+| `[...].append()` | Append the listed elements to the existing list. |
+
+With directives, the same mutation only names the entry it changes and how to match it:
+
+```
+Domain{
+  OS: DomainOS{SMBios: DomainSMBios{Mode: "sysinfo"}},
+  SysInfo: [DomainSysInfo{SMBIOS: DomainSysInfoSMBIOS{System: DomainSysInfoSystem{
+    Entry: [DomainSysInfoEntry{Name: "manufacturer", Value: vmi.Annotations["smbios.kubevirt.io/manufacturer"]}].mergeBy(e, e.Name)
+  }}}].mergeBy(s, has(s.SMBIOS))
+}
+```
 
 #### PreBoot Hook
 
@@ -208,7 +267,8 @@ access to the finalized artifacts while still allowing modifications before the 
 - Filesystem access via shared volume: the plugin author's Mutating Admission Policy (MAP) sets up an
   `emptyDir` volume mounted in both the compute container and the sidecar container. The sidecar can
   read and modify generated artifacts directly on the shared filesystem.
-- KubeVirt does not need artifact-specific code - the sidecar knows which files it needs to modify.
+- KubeVirt passes the artifact paths in an `artifact_paths` map (`cloudInitISO`, `ephemeralDiskDir`) - the sidecar
+  knows which files it needs to modify.
 - The [kubevirt/plugins](https://github.com/kubevirt/plugins) SDK will provide helpers for common operations
   (e.g., cloud-init ISO extraction, modification, and repacking).
 
@@ -247,6 +307,8 @@ and parameters, and can modify them before the migration begins.
 - The sidecar can enable/disable flags and set parameter values, giving full control over
   migration behavior. This allows plugins to both enable features (e.g., multifd) and
   configure them (e.g., number of parallel connections).
+- The response carries only the changes: `set_flags` and `clear_flags` for flag bits, and the parameters to set or
+  remove.
 - A new protobuf service and message types will be defined for this hook point.
 - The sidecar can also perform other pre-migration preparation (e.g., signaling external systems,
   preparing source-side resources).
@@ -319,7 +381,7 @@ Node hooks cannot modify `DomainSpec` or XML directly but can influence runtime 
 Plugins can implement both launcher and node hooks for cohesive functionality.
 
 Similarly to the launcher hooks, `virt-handler` communicates with the relevant socket at pre-defined hook points.
-It provides a `NodeHookContext` struct to provide context to the plugin's DaemonSet.
+It provides a `NodeContext` struct to provide context to the plugin's DaemonSet.
 
 #### Node hook points
 
@@ -357,6 +419,8 @@ The fact that admission policies/webhooks are listed in the `Plugin` CR has the 
 1. It provides a centric place to holistically understand every plugin component.
 2. It allows the KubeVirt plugin mechanism to track these objects and consider the plugin ready only when they are
 deployed and ready for action.
+
+**Note:** tracking and readiness verification are not implemented yet. The references are currently informational.
 
 #### Admission options
 
@@ -411,7 +475,7 @@ See [possible plans for the future](#possible-future-enhancements) below.
 These are the basic fields every plugin would need to populate:
 - failureStrategy: Defines the default behavior when a hook fails. `Fail` (default) blocks the operation, `Ignore` logs the error and continues. Individual hooks can override this.
 - condition: A CEL expression that filters which VMIs the plugin applies to. Individual hooks can further narrow with their own condition.
-- timeout: Per-hook field. The maximum duration to wait for a hook response before considering it failed (e.g. `30s`, `2m`).
+- timeout: Per-hook field. The maximum duration to wait for a hook response before considering it failed (e.g. `30s`, `2m`). Defaults to `30s`.
 
 The plugin’s name comes from the Kubernetes object metadata (`metadata.name`).
 Versioning and upgrade path are deferred to [future enhancements](#possible-future-enhancements).
@@ -469,6 +533,22 @@ While a fork is possible, the maintenance price of using it is huge,
 mainly because the core KubeVirt is not aware of the made changes,
 hence the added features can go through rough rebase conflicts, which is bad,
 or be completely broken by new KubeVirt logic, which is worse.
+
+## Limitations
+
+### Domain schema coverage
+
+Using a typed, validated domain model instead of raw XML is a deliberate tradeoff: it is what allows mutations to be
+checked, but it also bounds what plugins can express. Both `guestDefinition` modes operate on the libvirtxml types
+KubeVirt vendors, so a field those types do not model cannot be set:
+
+- CEL mutations are compiled at plugin admission against the control plane's schema and fail on unmodeled fields.
+- Sidecars exchange the domain as XML, but it is unmarshaled into the same typed model on both ends.
+- A replacement `virt-launcher` image alone is not enough: an unmodeled field also needs libvirtxml support plus a
+  KubeVirt dependency bump, or a downstream KubeVirt build against a patched libvirtxml.
+
+Allowing arbitrary, unvalidated XML modifications remains a non-goal: a raw pass-through would reintroduce the
+unvalidated modifications this VEP exists to prevent.
 
 ## Possible future enhancements
 
@@ -592,6 +672,7 @@ For example:
 -->
 
 - v1.9 (Alpha 1): Initial plugin framework - domain hooks, node hooks, admission policies, and plugin metadata. PRs #191, #358.
+- v1.10 (Alpha 2): `domainHooks` renamed to `launcherHooks`, new `preBoot` and `preMigrationSource` launcher hooks. PRs kubevirt/kubevirt#19160, #19403.
 
 ## Graduation Requirements
 
@@ -625,12 +706,17 @@ Alpha
 
 ### Alpha 2 (v1.10)
 
-- [ ] `domainHooks` renamed to `launcherHooks` with discriminated union structure.
-- [ ] `guestDefinition` launcher hook type supports CEL and sidecar modes (functionally equivalent to Alpha 1 domain hooks).
-- [ ] `preBoot` launcher hook is functional: fires after artifact generation, before VM start, with shared volume support.
-- [ ] `preMigrationSource` launcher hook is functional: sidecar can modify migration flags and parameters.
-- [ ] New gRPC service and protobuf messages for `preBoot` and `preMigrationSource` hooks.
-- [ ] Functional tests covering `preBoot` and `preMigrationSource` hook points.
+- [x] `domainHooks` renamed to `launcherHooks` with discriminated union structure.
+- [x] `guestDefinition` launcher hook type supports CEL and sidecar modes (functionally equivalent to Alpha 1 domain hooks).
+- [x] `preBoot` launcher hook is functional: fires after artifact generation, before VM start, with shared volume support.
+- [x] `preMigrationSource` launcher hook is functional: sidecar can modify migration flags and parameters.
+- [x] New gRPC service and protobuf messages for `preBoot` and `preMigrationSource` hooks.
+- [x] Functional tests covering `preBoot` and `preMigrationSource` hook points.
+
+### Alpha 3 (v1.11)
+
+- [ ] CEL `guestDefinition` mutations support the `mergeBy`, `removeBy` and `append()` list directives, and misuse is rejected at plugin admission.
+- [ ] Unit tests for the merge rules and a functional test for the SMBIOS example.
 
 ### Beta
 
