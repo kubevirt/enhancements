@@ -212,7 +212,7 @@ In essence, this PR proposes to move GA connection/supported status to the Comma
 ### End-to-end installation and invocation
 
 1. **Install the operator.** Install `virt-operator` without creating a KubeVirt
-   CR. It installs the plugin registration CRD during bootstrap.
+   CR. It installs the `PluginVirtualizationStack` CRD during bootstrap.
 2. **Wait for the CRD.** Wait for its `Established=True` condition.
 3. **Install the virtualization stack plugins.** The administrator deploys its privileged runtime
    DaemonSet and controller Service/Deployment, and makes its launcher image
@@ -222,16 +222,12 @@ In essence, this PR proposes to move GA connection/supported status to the Comma
 5. **Install KubeVirt core.** Create the KubeVirt CR with
    `PluggableVirtualizationStack` enabled. The operator installs core and gives handler registration read/watch
    access and the shared socket mount.
-6. **Discover and negotiate.** Each handler observes the registration, connects
-   locally, retries `GetInfo` until topology publication completes, and chooses
-   a compatible API version. It then loads topology before initializing
-   VM and Migration Target controllers.
-7. **Prepare the node.** The handler calls `GetNodeLabels`, applies labels,
-   starts and registers a device plugin for every device returned by `GetInfo`.
-   It then advertises that stack's readiness.
+6. **Discover Runtime Plugin and Finish Node Preparation.** If `PluggableVirtualizationStack` is enabled,
+   the handler looks for the declared UNIX socket in the `virt-runtime` directory.
+   On finding the desired socket, it connects to it and calls `GetVirtStackDevices` and `GetNodeLabels`.
+   Based on the response of those RPCs it sets up the permanent device plugins and node labels.
 8. **Create a VMI.** The `virt-controller` uses the launcher-rendering
-   controller plugin to render a launcher pod with stack availability selectors
-   and requests for all required device resources.
+   controller plugin to render a launcher pod with requests for all required device resources.
 9. **Invoke the runtime.** During VMI reconciliation, the handler calls the
    runtime's resource and housekeeping RPCs. The plugin performs
    the operations and returns their results.
