@@ -1,4 +1,4 @@
-# VEP #222: VSOCK network namespace confinement
+# VEP #222: VSOCK network namespace confinement and live enablement
 
 ## VEP Status Metadata
 
@@ -36,6 +36,11 @@ proposes leveraging this kernel feature in KubeVirt to isolate each
 improving security by preventing unauthorized VSOCK access from other
 processes on nodes, including those running in other Pods.
 
+In the 1.11 cycle, this VEP also adds live VSOCK enablement without a guest
+reboot. A live migration provisions the host device in a new launcher Pod,
+then VSOCK is attached to the running domain. This uses the existing `VSOCK`
+gate and live-update policies.
+
 ## Motivation
 
 The current VSOCK implementation in KubeVirt has several limitations:
@@ -53,6 +58,12 @@ The current VSOCK implementation in KubeVirt has several limitations:
    complexity with in-memory state. It also complicates cross-cluster live
    migration, since CIDs must be coordinated between source and target clusters
    to avoid conflicts.
+
+3. **Restart required to enable VSOCK**: Setting
+   `spec.template.spec.domain.devices.autoattachVSOCK: true` on a running VM
+   currently sets `RestartRequired`. Guest and hypervisor support for hotplug
+   already exists, but KubeVirt must provision the host device, allocate a CID
+   and reconcile attachment before the guest can use it.
 
 ### Attack surface of unconfined VSOCK
 
@@ -88,12 +99,16 @@ for `local`-mode Pods.
 
 - Improve VSOCK security by isolating each VM's VSOCK device within its Pod's
   network namespace, so that only processes within the same Pod can access it
-- The change should be transparent to users of the KubeVirt VSOCK API - existing
-  workflows continue to work without modification
+- Namespace confinement should be transparent to users of the KubeVirt VSOCK
+  API - existing workflows continue to work without modification
 - Support both `global` and `local` VSOCK modes during beta, so clusters
   that have not yet adopted Linux 7.0 continue to function
 - Use the beta period to gather feedback on whether `global` mode support
   should be retained long-term or removed at GA
+- Enable VSOCK on eligible running VMs without rebooting the guest, using the
+  existing `VSOCK` gate, `LiveUpdate` rollout strategy and `LiveMigrate`
+  workload update method
+- Report why a live enablement cannot complete and when a restart is needed
 
 ## Non Goals
 
@@ -102,15 +117,20 @@ for `local`-mode Pods.
   is reused
 - Providing a knob to switch between `global` and `local` mode - the mode is
   determined by the kernel sysctl on nodes
+- Live removal of VSOCK or changes to its CID
+- In-place attachment to VMs that cannot be live updated
+- User changes to standalone VMI specs or configuration of guest services
 
 ## Definition of Users
 
-- **VM owners**: Users running VMs with VSOCK enabled who benefit from improved
-  isolation without configuration changes
+- **VM owners**: Users running VMs with VSOCK, who benefit from improved
+  isolation without configuration changes, or who want to enable VSOCK on
+  running VMs
 - **Guest application developers**: Developers of applications inside VMs
   that communicate over VSOCKs
-- **Cluster administrators**: Operators who deploy and configure KubeVirt on
-  clusters with varying kernel versions
+- **Cluster administrators**: Operators who configure namespace support on
+  nodes and use existing rollout and workload update policies to control
+  whether VSOCK can be enabled live
 
 ## User Stories
 
@@ -132,6 +152,13 @@ for `local`-mode Pods.
 - As a **cluster administrator**, I want `virt-handler` to clearly log when
   VSOCK is running in `global` mode on a node, so I can identify nodes that
   could benefit from kernel configuration updates.
+
+- As a **VM owner**, I want to enable VSOCK on a running, live-updatable VM by
+  changing `autoattachVSOCK`, without rebooting the guest. If this cannot
+  complete, I want a clear pending or `RestartRequired` indication.
+
+- As a **cluster administrator**, I want live enablement of VSOCK on a VM
+  to follow the cluster's rollout and workload update policies.
 
 ## Repos
 
@@ -255,10 +282,67 @@ for a VM in a `local`-mode namespace:
    between `virt-handler` and the guest is needed
 4. Tears down the CID 2 listener after the handshake completes or fails
 
+### Change 5: Enable VSOCK on running VMs
+
+A launcher Pod created without VSOCK lacks `/dev/vhost-vsock`. Migration
+provisions `devices.kubevirt.io/vhost-vsock` through the existing device
+plugin and replaces older launchers with one that supports attachment.
+
+#### Eligibility and reconciliation
+
+With the `VSOCK` gate, `LiveUpdate` rollout strategy and `LiveMigrate` method,
+the VM controller applies `autoattachVSOCK` to a migratable running VMI.
+Other restart-required changes prevent new enablement. Ineligible requests
+are reported in the VM's `status.conditions` as `RestartRequired` with
+`status: "True"`, a reason and a message.
+
+The VMI reports `MigrationRequired` while the active Pod lacks the VSOCK
+allocation. The existing workload updater migrates the VM to a Pod with the
+host device. Once migration completes and that Pod is active, KubeVirt assigns
+`status.VSOCKCID` and attaches VSOCK. Connections return HTTP 409 until the
+device is observed in the running domain; CID assignment alone does not
+establish readiness.
+
+CID handling follows
+[enhancements#552](https://github.com/kubevirt/enhancements/pull/552) and its
+implementation in [kubevirt#20130](https://github.com/kubevirt/kubevirt/pull/20130).
+Live enablement assigns a CID only after the active Pod has the host device
+and never changes an existing CID.
+
+#### Failure handling and guest behavior
+
+- **Before CID assignment**: withdrawing the request or losing the gate,
+  policy or migratability prerequisites reverts the pending VMI change.
+  A retained but ineligible VM request reports `RestartRequired`.
+- **After CID assignment**: attachment continues despite gate or policy
+  changes; removing VSOCK requires a restart.
+- **Attachment fails**: any attachment failure reports VM `RestartRequired`,
+  emits a warning and retries. Connections remain pending until attachment
+  is observed. Migration or CID allocation delays are pending, not failures.
+- **`Evict` is configured**: existing eviction behavior still applies if
+  `LiveMigrate` is removed or the VM becomes non-migratable. Use `LiveMigrate`
+  without `Evict` for the no-reboot workflow.
+
+Existing VSOCK devices and their CIDs are left unchanged, so guest services
+already using an assigned CID continue to work. Legacy CID `3` compatibility
+remains as defined in
+[enhancements#552](https://github.com/kubevirt/enhancements/pull/552).
+
+For newly enabled VMs, verify whether guest software such as
+`systemd-ssh-generator` needs `systemctl daemon-reload`; KubeVirt does not
+configure guest services.
+
 ## API Examples
 
-No API changes are required. Existing specifications with
-`AutoattachVSOCK: true` continue to work as before.
+With the live-enablement prerequisites satisfied, patch the VM template:
+
+```bash
+kubectl patch vm my-vm --type merge \
+  -p '{"spec":{"template":{"spec":{"domain":{"devices":{"autoattachVSOCK":true}}}}}}'
+```
+
+Ineligible VMs report `RestartRequired`, for example with the message
+`VSOCK hotplug is only available for migratable VMs`.
 
 ## Alternatives
 
@@ -305,11 +389,16 @@ confinement. This was rejected in favor of extending the existing `VSOCK` gate -
 namespace confinement is an improvement to the VSOCK feature, not a separate
 feature.
 
+### In-place VSOCK attachment
+
+`LiveMigrate` is the existing live-update method and provisions the host
+device through the target Pod. In-place provisioning is deferred.
+
 ## Scalability
 
-No scalability concerns. The sysctl is read once per node at `virt-handler`
-startup. The network-namespace-aware dial adds one `setns` syscall per VSOCK
-connection, which is negligible.
+For namespace confinement, the sysctl is read once per node at
+`virt-handler` startup. The namespace-aware dial adds one `setns` syscall
+per VSOCK connection.
 
 ## Update/Rollback Compatibility
 
@@ -331,6 +420,12 @@ in the KubeVirt CR), they retain their inherited mode and dynamically-assigned
 CIDs. The namespace-aware dial (Change 3) handles both modes, since entering
 a global-mode network namespace before dialing is harmless.
 
+New live-enablement requests wait for the infrastructure upgrade to finish.
+After an upgrade or policy change, a request previously marked
+`RestartRequired` solely because VSOCK was not live-updatable can become
+eligible. Its restart condition is cleared and live enablement proceeds
+automatically; unrelated restart requirements are preserved.
+
 ### Rollback
 
 Since `virt-handler` does not modify the sysctl, rollback does not require
@@ -338,6 +433,9 @@ node reboots. The old `virt-handler` dials VSOCK from the host network
 namespace, which cannot reach into local-mode namespaces. If `local` mode was
 configured, the administrator must reboot nodes to reset the sysctl back to
 `global` (it is write-once) before the old VSOCK behavior works again.
+
+Older launchers cannot complete a pending VSOCK attachment; restarting the
+VM applies the requested configuration after downgrade.
 
 ### GA upgrade
 
@@ -360,6 +458,15 @@ release notes for the preceding beta releases.
 - **Global mode test**: Verify that VSOCK continues to work on nodes without
   `child_ns_mode` support (global mode fallback)
 - **Existing tests**: Run `tests/vmi_vsock_test.go` to ensure no regressions
+- **Live enablement**: verify automatic migration without a guest reboot,
+  observed attachment, plain/TLS connectivity, later migrations and restart.
+- **Policies and recovery**: cover ineligible requests, pending rollback,
+  `Evict` races, failed/unschedulable migrations and attachment failures.
+- **Compatibility**: cover older launchers, upgrade deferral and reevaluation,
+  downgrade recovery, mixed-mode migrations and guest-service reloads.
+- **Unit tests for live enablement**: cover guarded updates and admission,
+  combined migration requirements, CID timing, pending-device tolerance,
+  idempotent attachment and connection errors before stream upgrade.
 
 ## Implementation History
 
@@ -410,7 +517,19 @@ confinement support as part of the graduation:
   service in `global` mode requires extended support beyond GA
 - [ ] Stable across at least one release with no regressions
 
+### Live enablement (v1.11.0)
+
+Live enablement targets v1.11.0 under the existing Beta `VSOCK` gate.
+
+- [ ] Eligibility, guarded updates and pending rollback implemented
+- [ ] Migration provisioning and CID assignment after target handoff implemented
+- [ ] Idempotent attachment, observed readiness and actionable failures implemented
+- [ ] Policy, failure, upgrade and rollback coverage described above passes
+- [ ] User guide and release notes cover migration and `Evict` behavior
+
 ### GA
+
+GA timing remains open while the feature matures under the Beta gate.
 
 - [ ] Decide whether to require `local` mode or retain `global` mode support,
   based on beta feedback
@@ -419,3 +538,4 @@ confinement support as part of the graduation:
   `System.CABundle` gRPC service removed, `global` mode code paths removed
 - [ ] Stable across multiple releases
 - [ ] No reported regressions in VSOCK connectivity
+- [ ] Live enablement stable across multiple releases under the Beta gate
