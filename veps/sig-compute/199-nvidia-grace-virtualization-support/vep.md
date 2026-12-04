@@ -10,108 +10,118 @@
 
 ### Release Signoff Checklist
 
-Items marked with (R) are required prior to targeting a release.
+Items marked with (R) are required *prior to targeting to a milestone / release*.
 
-- [x] (R) Enhancement issue created: [#199](https://github.com/kubevirt/enhancements/issues/199)
+- [x] (R) Enhancement issue created, which links to VEP dir in [kubevirt/enhancements](https://github.com/kubevirt/enhancements/issues/199) (not the initial VEP PR)
 - [x] (R) Alpha target version is explicitly mentioned and approved
 - [ ] (R) Beta target version is explicitly mentioned and approved
 - [ ] (R) GA target version is explicitly mentioned and approved
 
 ## Overview
 
-This VEP defines GPU passthrough on NVIDIA Grace Hopper, Grace Blackwell
-(GB200/GB300), and Vera Rubin ARM64 platforms. KubeVirt derives the guest I/O
-platform from assigned devices and host topology: accelerated SMMUv3, ACPI
-Generic Initiator (GI) NUMA cells, NUMA distances, and a large-BAR MMIO aperture.
+This VEP introduces a small, **inference-first** baseline that lets KubeVirt run NVIDIA Grace Hopper and Grace Blackwell (GB200/GB300) GPU passthrough VMs on ARM64.
 
-The v1.11 update proposes renaming `GraceIOVirtualization` to
-`NVIDIAArmIOVirtualization`, configurable additional PCI IDs, SMMUv3 property
-auto-detection, and vCMDQ for Grace Blackwell and Vera Rubin. The original v1.9
-Alpha baseline retains its historical gate name; current upstream remains Alpha
-until the implementation and graduation criteria below are met.
+The v1.9 Alpha baseline uses `GraceIOVirtualization`. The v1.11 update proposes a shared Grace/Vera contract, the canonical gate name `NVIDIAArmIOVirtualization` with a deprecated `GraceIOVirtualization` alias, configurable additional PCI IDs, SMMUv3 property auto-detection, and vCMDQ for Grace Blackwell and Vera Rubin. Current upstream remains Alpha until the implementation and Beta criteria below are met.
+
+Below, “Phase 1” describes the original Alpha baseline; “Grace-class” device handling also applies to Vera Rubin under the shared contract unless a platform-specific difference is stated. Gate references in baseline sections denote the same logical feature after renaming; v1.9 history retains its original spelling.
+
+The Phase 1 contract is:
+
+- A new `GraceIOVirtualization` feature gate controlling all Grace-specific domain conversion behavior.
+- Explicit dependency on `PCINUMAAwareTopology` ([VEP 115](https://github.com/kubevirt/enhancements/issues/115)) for NUMA-aware PCI placement.
+- Explicit dependency on the generic IOMMUFD path defined by [VEP 266](https://github.com/kubevirt/enhancements/issues/266) ([design PR #267](https://github.com/kubevirt/enhancements/pull/267)) for host device binding and FD delivery.
+- SMMUv3 IOMMU device emission per PCIe bus that hosts a passed-through Grace GPU.
+- ACPI Generic Initiator (GI) guest NUMA topology derived from the host via ACPI/sysfs and remapped onto guest NUMA cell IDs.
+- Automatic, platform-aware large-BAR `pcihole64` sizing from device BARs.
+- Admission validation for the Grace-specific configuration constraints introduced by Phase 1.
+
+EGM, PCIe link speed/width modeling, PCIe switch topology mirroring, mixed GPU+NIC topologies, and any per-GPU PXB isolation work that goes beyond the kubevirt-aie baseline are explicitly **out of scope** for this VEP and will be specified in follow-up VEPs or design documents.
 
 ## Motivation
 
-Grace and Vera GPU workloads require a guest I/O platform beyond conventional
-PCI assignment. Missing SMMUv3/GI topology can prevent driver initialization;
-an undersized MMIO aperture can leave GPU BARs unassigned. KubeVirt should
-construct this platform from host information rather than require per-VM QEMU
-arguments. A shared gate and configuration name reflect both processor families.
+NVIDIA Grace Hopper and Grace Blackwell systems are becoming a standard substrate for AI and HPC on ARM64. Running these workloads inside KubeVirt VMs gives operators multi-tenancy, security isolation, and a Kubernetes-native lifecycle, but Grace introduces Cache Coherent Interconnect via NVLink-C2C between CPU and GPU and ARM64-specific I/O virtualization requirements (SMMUv3, ACPI Generic Initiator NUMA cells, very large device BARs) that x86 passthrough does not have.
+
+Without first-class support, operators must hand-craft QEMU command lines covering SMMUv3, GI NUMA cells, and 64-bit PCI hole sizing per VM. This VEP builds on the Grace baseline validated in [kubevirt-aie](https://github.com/kubevirt/kubevirt-aie) fork and defines the remaining Phase 1 guest-visible contract needed for upstream KubeVirt.
 
 ## Goals
 
-- Support Grace Hopper, GB200/GB300, and Vera Rubin through existing host-device requests.
-- Derive SMMUv3, GI topology, distances, and MMIO sizing from the host.
-- Reuse NUMA-aware PCI placement and native IOMMUFD allocation/FD delivery.
-- Extend device recognition to compatible additional PCI IDs without a code change.
-- Define gate migration, launch consistency, actionable errors, and platform qualification.
+- Extend the baseline to Vera Rubin, configurable compatible PCI IDs, and the shared feature gate, targeting Beta in v1.11.
+- Make Grace GPU passthrough work on Grace Hopper and Grace Blackwell using the inference-first model already validated in kubevirt-aie.
+- Confine all Grace-specific domain conversion behavior behind the `GraceIOVirtualization` feature gate.
+- Reuse existing KubeVirt building blocks (VEP 115 NUMA-aware PCI placement, VEP 266 IOMMUFD) instead of duplicating them.
+- Derive Grace-specific guest topology (GI NUMA cells, NUMA distances, MMIO aperture) from host ACPI/sysfs at domain conversion time.
+- Reject statically invalid Grace VMI configurations at admission time, and fail fast with actionable errors for node-local discovery or runtime failures.
 
 ## Non Goals
 
-- User-controlled GI topology, PCI placement, or `pcihole64` overrides.
-- EGM/vEGM, vGPU/MIG orchestration, mixed GPU/NIC isolation, PCIe switch or
-  link-speed modeling, additional per-GPU PXB policies, or multi-node NVLink modeling.
-- Live migration: this VEP defines neither device-state transfer nor destination
-  reconstruction of node-local topology.
-- x86/non-Grace/Vera platforms, or packaging/upstreaming the required QEMU/libvirt changes.
+- Defining a user-visible API for Grace topology (GI cell counts, NUMA distances, MMIO sizing, per-GPU PCI placement). All of these are inferred from the host.
+- EGM (Extended GPU Memory) backing for guest memory.
+- vCMDQ on platforms other than the qualified Grace Blackwell and Vera Rubin profiles.
+- PCIe link speed and width modeling on guest root ports.
+- PCIe switch topology mirroring (e.g. ConnectX/BlueField/NVMe behind a switch).
+- Mixed GPU + SR-IOV NIC topologies with independent isolation policies.
+- Per-GPU PXB isolation beyond what is already validated by the kubevirt-aie baseline.
+- Generic large-BAR `pcihole64` API. This VEP does not introduce an override option to escape auto-configuration, see [Large-BAR MMIO Aperture (auto-sized)](#large-bar-mmio-aperture-auto-sized).
+- vGPU or MIG orchestration. This VEP covers passthrough only.
+- Live migration: no device-state transfer or destination reconstruction of node-local topology is defined.
+- Multi-node NVLink / GB200 NVL topology modeling.
+- x86 platforms or platforms outside Grace Hopper, Grace Blackwell, and Vera Rubin.
+- Upstreaming the NVIDIA QEMU/libvirt patches; those are a platform prerequisite, not a KubeVirt code change.
+- Packaging NVIDIA QEMU/Libvirt with specific support on Grace-system for KubeVirt.
 
 ## Definition of Users
 
-Infrastructure administrators and platform engineers running GPU workloads on
-Grace or Vera ARM64 Kubernetes nodes.
+Infrastructure administrators, cloud providers, and platform engineers deploying NVIDIA Grace Hopper or Grace Blackwell systems for AI and HPC workloads on ARM64 Kubernetes clusters.
 
 ## User Stories
 
-- Request a GPU through the standard host-device API and receive its required guest platform.
-- Reject invalid requests before boot and report node-local discovery failures clearly.
-- Configure additional compatible PCI IDs and migrate gate names safely across releases.
+- As a platform engineer, I want to assign one or more Grace GPUs to a VMI using the standard KubeVirt host device API and have KubeVirt configure SMMUv3, GI NUMA cells, and the 64-bit PCI hole automatically.
+- As an infrastructure administrator, I want KubeVirt to reject Grace VMIs that are statically incompatible with the Phase 1 baseline (for example missing feature gates or an unsupported architecture) at admission time rather than at VM boot.
+- As a cluster operator, I want Grace-specific behavior to be off by default and opt-in through a single feature gate so existing non-Grace workloads are unaffected.
 
 ## Repos
 
-- [kubevirt/kubevirt](https://github.com/kubevirt/kubevirt): API, admission, allocation, conversion, and tests.
-- [kubevirt/kubevirt-aie](https://github.com/kubevirt/kubevirt-aie): reference implementation and fork evidence.
-- [kubevirt/user-guide](https://github.com/kubevirt/user-guide): prerequisites, migration, and troubleshooting.
+- [kubevirt/kubevirt](https://github.com/kubevirt/kubevirt) upstream.
+- [kubevirt/kubevirt-aie](https://github.com/kubevirt/kubevirt-aie) for the validated Grace baseline; see [release-1.8-aie-nv](https://github.com/kubevirt/kubevirt-aie/tree/release-1.8-aie-nv) and [NVIDIA fork branch](https://github.com/kubevirt/kubevirt-aie/tree/release-1.7-aie-nv)
+- [kubevirt/user-guide](https://github.com/kubevirt/user-guide) for operator prerequisites, migration, and troubleshooting.
+
+---
 
 ## Design
 
-### Shared platform contract and prerequisites
+### Design Principles
 
-An eligible platform request maps an existing
-`spec.domain.devices.hostDevices[].deviceName` through `permittedHostDevices`
-to a recognized NVIDIA PCI vendor/device ID. Recognition uses the built-in table
-plus configured additional IDs, never resource-name patterns or node labels.
-The launcher verifies the allocated BDF's sysfs vendor/device and host platform.
+This VEP follows an **inference-first** model.
 
-| Platform | Guest contract | vCMDQ |
-| --- | --- | --- |
-| Grace Hopper | Accelerated SMMUv3, GI NUMA topology, distances, large-BAR aperture | No requirement in this revision; omit `cmdqv` |
-| Grace Blackwell (GB200/GB300) | Same, with separately qualified host topology | Required: `cmdqv='on'` |
-| Vera Rubin | Same, with separately qualified host topology | Required: `cmdqv='on'` |
+Operators do not describe Grace topology in the VMI spec. They request Grace GPUs through the existing host-device flow, and KubeVirt `virt-launcher` derives Grace-specific guest topology from host state at domain conversion time.
 
-All platforms require `PCINUMAAwareTopology`
-([VEP 115](https://github.com/kubevirt/enhancements/issues/115)) and `IOMMUFD`
-([VEP 266](https://github.com/kubevirt/enhancements/blob/main/veps/sig-compute/266-hostdev-iommufd/vep.md)).
-IOMMUFD allocation and FD delivery are native to `virt-handler`; no standalone
-IOMMUFD plugin is required. The platform gate does not enable dependency gates.
+| Behavior | Source |
+| --- | --- |
+| Whether Grace handling applies | `GraceIOVirtualization` feature gate, a Grace-class GPU host-device request, and Grace host detection in `virt-launcher` |
+| SMMUv3 device emission | VEP 199 guest contract, VEP 115 PCI bus placement, and host IOMMU capability discovery |
+| GI NUMA cell count and grouping per GPU | Host ACPI/sysfs, with documented implementation fallback for incomplete platform data |
+| Guest NUMA distance vectors involving GI cells | Host ACPI SLIT / `nodeX/distance` when available, remapped to guest cell IDs |
+| Large-BAR `pcihole64` size | Assigned device BARs plus implementation-owned platform alignment/safety margins |
+| Host device binding via IOMMUFD | Generic VEP 266 IOMMUFD path |
+| NUMA-aware PCI placement of Grace GPUs | VEP 115 `PCINUMAAwareTopology`; VEP 199 consumes the resulting guest PCI buses |
 
-Hosts must provide SMMUv3 nested translation, discoverable GI topology, and the
-required VFIO/IOMMUFD operations. Linux 6.2 and libvirt 12.2 are generic IOMMUFD
-floors, not sufficient platform-enablement versions. The launcher must provide
-per-bus SMMUv3, hostdev GI association, large apertures, and host SMMU property
-discovery; GB/VR additionally require working host/QEMU CMDQV and libvirt XML support.
-Qualified GB/VR deployments require prepared CPU/NUMA placement and hugepages
-matching the VMI request.
+This VEP defines the **required guest-visible behavior** for the Phase 1 baseline. It does not prescribe one exact discovery algorithm. An implementation is acceptable if it produces the same guest contract, fails closed when required platform support is missing, and remains compatible with VEP 115 and VEP 266.
 
-AIE #74/#75 reference QEMU `10.1.0-25.el10nv` and libvirt `12.5.0-1.el10nv`.
-These identify a fork stack, not support in every similarly versioned upstream
-build. Before Beta, required changes must be accepted and consumed by the
-upstream launcher, with an exact qualified stack matrix in operator documentation.
+### Feature Gates and Dependencies
+
+Phase 1 introduces a single feature gate:
+
+- **`GraceIOVirtualization`** (alpha, off by default) gates all Grace-specific domain conversion behavior described in this VEP. `GraceIOVirtualization` does not implicitly enable any other feature gate. Where Grace depends on existing KubeVirt functionality, those dependencies must be enabled explicitly:
+
+- **`PCINUMAAwareTopology`** ([VEP 115](https://github.com/kubevirt/enhancements/issues/115)) must be enabled. Grace reuses the generic NUMA-aware PCI placement behavior and does not introduce a separate placement planner in Phase 1.
+
+- **IOMMUFD** ([VEP 266](https://github.com/kubevirt/enhancements/issues/266)) must be available for Grace host-device binding. VEP 199 consumes native `virt-handler` IOMMUFD allocation, FD delivery, and domain-level `<iommufd>` behavior from VEP 266; it does not redefine those mechanisms.
+
+Admission rejects statically invalid Grace VMIs, such as missing required feature gates or unsupported architecture. Node-local details, including actual GI ranges, distance vectors, BAR sizes, and IOMMUFD FD availability, are validated by `virt-launcher` during domain conversion and must fail fast with actionable errors when unavailable.
 
 ### Feature gate rename
 
-`NVIDIAArmIOVirtualization` and legacy `GraceIOVirtualization` denote one logical
-feature. Admission, controller, handler, and launcher use the same evaluator;
-registering two independent gates does not implement aliasing.
+`NVIDIAArmIOVirtualization` and legacy `GraceIOVirtualization` denote one logical feature. Admission, controller, handler, and launcher use the same evaluator; registering two independent gates does not implement aliasing.
 
 Before GA, normalize both spellings and apply this precedence:
 
@@ -119,108 +129,193 @@ Before GA, normalize both spellings and apply this precedence:
 2. Otherwise, either name in `disabledFeatureGates` disables it.
 3. Otherwise, use the stage default: Alpha off, Beta on.
 
-The old spelling emits a rename warning, not a feature-retirement warning.
-Keep the alias through Beta and the supported upgrade/rollback window; its
-removal needs a later VEP update defining release boundaries. At GA the behavior
-is always active for eligible requests and retained gate names are redundant.
-The rename itself does not change the feature's default or maturity.
+The old spelling emits a rename warning, not a feature-retirement warning. Keep the alias through Beta and the supported upgrade/rollback window; its removal needs a later VEP update defining release boundaries. At GA the behavior is always active for eligible requests and retained gate names are redundant. The rename itself does not change the feature's default or maturity.
 
 ### Additional PCI IDs
 
-`spec.configuration.nvidiaArmIOVirtualization` is an optional object containing
-optional, mutable `additionalPCIDeviceIDs: []string`, defaulting to an empty list.
-It is the sole proposed configuration spelling; gate aliasing creates no CR-field
-alias. If an earlier spelling exists in a released schema, a field migration
-must be defined before replacing it.
+`spec.configuration.nvidiaArmIOVirtualization` is an optional object containing optional, mutable `additionalPCIDeviceIDs: []string`, defaulting to an empty list. It is the sole proposed configuration spelling; gate aliasing creates no CR-field alias. If an earlier spelling exists in a released schema, a field migration must be defined before replacing it.
 
-Each entry must match `^[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}$`, with NVIDIA vendor `10DE`.
-Compare normalized uppercase values. Reject malformed IDs, wildcards, whitespace,
-class/subsystem selectors, and duplicate normalized list entries. Accept entries
-already built in and deduplicate the effective union: an upstream ID addition
-must not invalidate an existing CR. Entries cannot remove/override built-in IDs.
-Stored configuration does not bypass a disabled gate.
+Each entry must match `^[0-9A-Fa-f]{4}:[0-9A-Fa-f]{4}$`, with NVIDIA vendor `10DE`. Compare normalized uppercase values. Reject malformed IDs, wildcards, whitespace, class/subsystem selectors, and duplicate normalized list entries. Accept entries already built in and deduplicate the effective union: an upstream ID addition must not invalidate an existing CR. Entries cannot remove/override built-in IDs. Stored configuration does not bypass a disabled gate.
 
-Administrators must establish hardware compatibility before adding an ID.
-Matching an ID proves identity, not qualification or host capability. Additional
-IDs receive the same platform checks and guest contract as built-in devices.
+Administrators must establish hardware compatibility before adding an ID. Matching an ID proves identity, not qualification or host capability. Additional IDs receive the same platform checks and guest contract as built-in devices.
 
 ### Admission and launch consistency
 
-Admission validates architecture `arm64`, machine type `virt`, dedicated CPU
-placement, required gates, and permitted device mappings. Node-local BDF, GI,
-BAR, SMMUv3, and FD checks occur at launch. Missing prerequisites reject the
-request or fail launch with actionable events/logs; required topology must not
-be silently dropped.
+Admission validates architecture `arm64`, machine type `virt`, dedicated CPU placement, required gates, and permitted device mappings. Node-local BDF, GI, BAR, SMMUv3, and FD checks occur at launch. Missing prerequisites reject the request or fail launch with actionable events/logs; required topology must not be silently dropped.
 
-To retain required classification after a configuration change, this revision
-proposes an internal `kubevirt.io/nvidia-arm-io-requirements` VMI annotation:
+To retain required classification after a configuration change, this revision proposes an internal `kubevirt.io/nvidia-arm-io-requirements` VMI annotation:
 
-- Versioned JSON containing `configurationResourceVersion` and entries
-  `{deviceName, resourceName, pciVendorDeviceID}` for classified requests.
-- Creating admission computes/replaces it from authoritative configuration,
-  idempotently on webhook reinvocation; validation verifies the result. It never
-  trusts a client-supplied value. Clients cannot change/remove it on VMI updates.
-- It is server-owned bookkeeping, not an opt-in/topology API. VM templates do not
-  carry it; it contains no credentials/BDFs and must fit VMI metadata limits.
-  Unknown/malformed versions fail launch. Platform-device hotplug is outside scope.
+- Versioned JSON containing `configurationResourceVersion` and entries `{deviceName, resourceName, pciVendorDeviceID}` for classified requests.
+- Creating admission computes/replaces it from authoritative configuration, idempotently on webhook reinvocation; validation verifies the result. It never trusts a client-supplied value. Clients cannot change/remove it on VMI updates.
+- It is server-owned bookkeeping, not an opt-in/topology API. VM templates do not carry it; it contains no credentials/BDFs and must fit VMI metadata limits. Unknown/malformed versions fail launch. Platform-device hotplug is outside scope.
 
-Before conversion, handler captures one initialized configuration-cache snapshot
-and sends its revision, effective IDs, permitted resource mappings, resolved gate
-state, and admission record to launcher over the launch RPC. Launcher uses this
-snapshot throughout classification and sysfs verification, without per-device
-API reads. Each recorded request must still be permitted, resolve to an allocated
-alias, and match its expected ID. ID removal cannot erase the recorded requirement
-and bypass verification. Reconstruct missing records for currently recognized
-built-in Alpha requests; do not skip verification of recognized allocated devices.
+Before conversion, handler captures one initialized configuration-cache snapshot and sends its revision, effective IDs, permitted resource mappings, resolved gate state, and admission record to launcher over the launch RPC. Launcher uses this snapshot throughout classification and sysfs verification, without per-device API reads. Each recorded request must still be permitted, resolve to an allocated alias, and match its expected ID. ID removal cannot erase the recorded requirement and bypass verification. Reconstruct missing records for currently recognized built-in Alpha requests; do not skip verification of recognized allocated devices.
 
-An ID absent from the launch snapshot fails a recorded request. Removal after
-capture affects the next launch, not the running/being-defined domain. Cache
-observation is asynchronous; ID removal is not a linearizable revocation barrier.
-For that operational effect, halt affected workloads and wait for updated
-configuration observation before restarting them. New admission after removal
-has no reservation of the old ID. Enable configurable IDs only after the whole
-admission-to-launch path can enforce this record; see rollback requirements.
+An ID absent from the launch snapshot fails a recorded request. Removal after capture affects the next launch, not the running/being-defined domain. Cache observation is asynchronous; ID removal is not a linearizable revocation barrier. For that operational effect, halt affected workloads and wait for updated configuration observation before restarting them. New admission after removal has no reservation of the old ID. Enable configurable IDs only after the whole admission-to-launch path can enforce this record; see rollback requirements.
 
-### Guest topology and MMIO
+### Activation Surface
 
-| Domain output | Derivation |
-| --- | --- |
-| One `<iommu model='smmuv3'>` per bus carrying an assigned platform GPU | Guest bus assigned by VEP 115; `accel='on'`, `ats='on'` |
-| GPU `<hostdev><acpi nodeset='...'/></hostdev>` | Host GI nodes remapped to guest NUMA cell IDs |
-| CPU-less, zero-memory GI cells after CPU cells | Host ACPI/sysfs, including partial GPU assignment |
-| NUMA distances | Host distance vectors projected through host-to-guest node mapping |
-| Root `<pcihole64 unit='KiB'>...</pcihole64>` | Sum assigned 64-bit prefetchable BARs, round with platform alignment/margin |
-| Domain `<iommufd enabled='yes' fdgroup='...'/>` and hostdev binding | Generic VEP 266 allocation and FD delivery |
+#### Grace Device Classification
 
-GI counts, distance constants, BAR floors, and bus numbering are not user API.
-Prefer host discovery; qualified platform fallbacks for incomplete GI/distance
-data must be documented. Never copy Grace constants onto Vera without evidence.
-IOMMUFD and accelerated SMMUv3 are mandatory; no legacy-VFIO/nonaccelerated fallback.
-If MMIO inference is insufficient, fix inference; a generic override needs a
-separate proposal.
+A **Grace-class GPU host device** is a PCI host device whose KubeVirt `permittedHostDevices` entry maps the requested `deviceName` to a recognized NVIDIA Grace/Vera GPU PCI vendor/device ID from the built-in table plus configured additional IDs. Resource names such as `nvidia.com/GB100_*` are operator-facing handles, but the classification is based on the underlying PCI vendor/device IDs, not on the resource name string alone.
 
-### SMMUv3 properties and vCMDQ
+Admission may use the KubeVirt host-device configuration to determine whether a requested `spec.domain.devices.hostDevices[].deviceName` is Grace-class. During domain conversion, `virt-launcher` must verify the assigned BDF through sysfs, for example `/sys/bus/pci/devices/<bdf>/vendor` and `/sys/bus/pci/devices/<bdf>/device`, before applying Grace-specific topology.
 
-The proposed auto-detection path sets `accel='on'` and omits `oas`, `ril`, and
-`ssidSize`, allowing the qualified lower stack to obtain supported host values.
-`QEMU_CAPS_ARM_SMMUV3_ACCEL` is a libvirt capability identifier, not a QEMU-version
-guarantee. Current upstream Alpha still emits explicit properties; removing
-them is upstream work demonstrated by [AIE #74](https://github.com/kubevirt/kubevirt-aie/pull/74).
+Node labels are not the classification mechanism. They may help scheduling, but Grace activation depends on the feature gate, the requested host-device resource, and runtime verification of the assigned PCI device.
+
+There is **no Grace-specific user-facing VMI API** in Phase 1. Grace handling is activated when all of the following are true:
+
+1. `GraceIOVirtualization` is enabled and the required VEP 115 / VEP 266 prerequisites are configured.
+2. The VMI requests one or more Grace-class GPU host devices through the existing host-device API.
+3. `virt-launcher` detects a Grace-capable host and matching Grace GPU devices.
+
+No annotation is required to opt a VMI into Grace handling. The previously proposed `alpha.kubevirt.io/graceVirtualization` annotation is removed from this VEP. EGM remains deferred; the v1.11 vCMDQ extension below is inferred from the qualified host profile.
+
+### Phase 1 Guest Contract
+
+When a Grace VMI is admitted, scheduled to a compatible Grace node, and Grace handling is active, KubeVirt provides the following guest-visible behavior:
+
+- Each PCIe bus that carries a passed-through Grace GPU has an associated guest-visible SMMUv3 IOMMU device in the libvirt domain.
+- Each passed-through Grace GPU is associated with a guest GI NUMA cell range, and the GPU `<hostdev>` references that range using `<acpi nodeset='...'>`.
+- Guest NUMA distances are derived from host ACPI/sysfs data when available and remapped to guest cell IDs. Documented platform defaults may be used only as implementation fallback.
+- The `pcie-root` controller has an auto-sized `<pcihole64>` value large enough for the aggregate 64-bit prefetchable BAR footprint plus KubeVirt-owned platform margins.
+- Host-device binding uses the generic VEP 266 IOMMUFD path.
+
+---
+
+## SMMUv3 Emission
+
+When Grace handling is active, KubeVirt emits one libvirt `<iommu model='smmuv3'>` element for each guest PCIe bus that carries a passed-through Grace GPU. The `pciBus` value is derived from the guest PCI bus or controller allocated by the VEP 115 NUMA-aware placement logic; VEP 199 does
+not prescribe a numbering scheme.
+
+```xml
+<devices>
+  <iommu model='smmuv3'>
+    <driver pciBus='...' accel='on' ats='...' ril='...' ssidSize='...' oas='...'/>
+  </iommu>
+</devices>
+```
+
+`pciBus` is derived from the guest PCI bus/controller allocated by the VEP 115 placement logic. `accel='on'` is required for the Phase 1 Grace contract; VEP 199 does not define a non-accelerated SMMUv3 fallback.
+
+The remaining SMMUv3 attributes are implementation-owned domain XML details. Where possible, KubeVirt should infer them from host IOMMU/device capabilities and the libvirt/QEMU platform defaults. The values used by the current kubevirt-aie baseline, such as `ats='on'`, `ril='off'`, `ssidSize='20'`, and `oas='48'`, may be used as alpha defaults for qualified Grace systems, but they are not user-visible API and are not stable VEP-level constants. If QEMU/libvirt grow reliable auto defaults for these attributes, KubeVirt may omit explicit values and let the lower layers select them.
+
+Notes:
+
+- VEP 199 owns the Grace guest-visible SMMUv3 topology.
+- VEP 266 owns the generic IOMMUFD path: native allocation, FD delivery, per-`<hostdev>` IOMMUFD binding, and the domain-level `<iommufd>` association.
+- `cmdqv` is not set in the original Phase 1 baseline. The v1.11 extension requires it for Grace Blackwell and Vera Rubin; see below.
+- If the selected node cannot provide the required VEP 266 IOMMUFD transport, KubeVirt must fail closed with an actionable error. Phase 1 does not define a silent downgrade to non-accelerated SMMUv3 for Grace passthrough.
+
+### SMMUv3 properties and vCMDQ (v1.11 extension)
+
+The proposed auto-detection path sets `accel='on'` and `ats='on'` and omits `oas`, `ril`, and `ssidSize`, allowing the qualified lower stack to obtain supported host values. `QEMU_CAPS_ARM_SMMUV3_ACCEL` is a libvirt capability identifier, not a QEMU-version guarantee. Current upstream Alpha still emits explicit properties; removing them is upstream work demonstrated by [AIE #74](https://github.com/kubevirt/kubevirt-aie/pull/74).
 
 The GB/VR profiles set `cmdqv='on'` for hardware command-queue virtualization.
-[AIE #75](https://github.com/kubevirt/kubevirt-aie/pull/75) defaults CMDQV on;
-it implements no capability-dependent omission. This VEP requires the supporting
-stack and actionable failure for an unknown host profile, missing XML/device
-support, or failed QEMU realization. Preserve the lower-layer error and never
-retry GB/VR with CMDQV silently disabled. Hopper omission must not default to on.
-Profile selection uses host discovery/qualification, not a configured GPU ID.
-Automatic capability-based fallback would require a separate documented design.
+[AIE #75](https://github.com/kubevirt/kubevirt-aie/pull/75) defaults CMDQV on; it implements no capability-dependent omission. This VEP requires the supporting stack and actionable failure for an unknown host profile, missing XML/device support, or failed QEMU realization. Preserve the lower-layer error and never retry GB/VR with CMDQV silently disabled. Hopper omission must not default to on. Profile selection uses host discovery/qualification, not a configured GPU ID. Do not apply Grace GI/distance constants to Vera without separate qualification. Automatic capability-based fallback would require a separate documented design.
+
+---
+
+## ACPI Generic Initiator Guest Topology
+
+NVIDIA Grace GPU passthrough requires guest ACPI Generic Initiator (GI) NUMA topology for the assigned GPUs. Without the expected GI topology, the NVIDIA guest driver can fail to initialize the passed-through GPU or leave it unusable for CUDA.
+
+### Sysfs-First Discovery Contract
+
+Phase 1 uses a sysfs-first discovery model. KubeVirt derives the guest GI topology from the selected host devices and the host-visible NUMA topology instead of making fixed Grace constants part of the VEP contract.
+
+The `release-1.8-aie-nv` already validated the core sysfs-first discovery primitive: it reads the GPU NUMA node, enumerates online host NUMA nodes, and identifies CPU-less, memory-less nodes from sysfs. VEP 199 builds the upstream contract around that host-discovered topology.
+
+The guest GI cell IDs, GI grouping, and distance matrix are therefore derived from host state. Phase 1 does not define a fixed contract such as exactly 8 GI cells per GPU or a fixed 10/11/40/80/120 distance table, which was validated as an alternative in `release-1.7-aie-nv` branch.
+
+### Guest NUMA Cell Layout
+
+The resulting guest topology adds CPU-less, zero-memory GI cells after the CPU NUMA cells produced by `guestMappingPassthrough`, and references those cells from the corresponding GPU `<hostdev>`:
+
+```xml
+<cpu>
+  <numa>
+    <!-- CPU cells from guestMappingPassthrough (count varies) -->
+    <cell id='0' cpus='0-N' memory='...' unit='KiB'/>
+    <!-- ... -->
+
+    <!-- GI cells for each passed-through Grace GPU. Count and grouping
+         are derived from host ACPI/sysfs. -->
+    <cell id='K'   memory='0' unit='KiB'/>
+    <cell id='K+1' memory='0' unit='KiB'/>
+    <!-- ... -->
+  </numa>
+</cpu>
+
+<devices>
+  <hostdev mode='subsystem' type='pci' managed='no'>
+    <source>
+      <address domain='0x0000' bus='0xNN' slot='0x00' function='0x0'/>
+    </source>
+    <acpi nodeset='K-K+M'/>
+  </hostdev>
+</devices>
+```
+
+The number of GI cells per GPU and the exact `nodeset` ranges depend on host ACPI data; they are not part of the VEP contract.
+
+### NUMA Distance Matrix
+
+The guest distance matrix for the synthesized topology is built by remapping host node IDs to guest cell IDs and reading the corresponding host distance vectors from `/sys/devices/system/node/nodeX/distance`. Because guest cells are renumbered (and a partial-passthrough VM may include only a subset of the host's GPUs), distances are projected through the host-to-guest mapping rather than copied verbatim.
+
+If the host does not expose a distance vector for a synthesized cell (for example a GI cell that is not visible via sysfs), the implementation MAY fall back to the kubevirt-aie baseline distance pattern. This fallback is documented as an implementation detail; the VEP contract is "use host ACPI/sysfs distances, remapped to guest cells".
+
+The schema impact (optional `<distances>` child on `<numa><cell>`, optional `cpus` attribute for CPU-less GI cells) is shared with VEP 115 and is not re-specified here.
+
+---
+
+## Large-BAR MMIO Aperture (auto-sized)
+
+Grace GPUs expose large 64-bit prefetchable BARs that exceed default QEMU 64-bit PCI MMIO aperture. If the aperture is too small, guest firmware can fail to assign the GPU BARs, which can prevent the VM from booting or leave the GPU unusable in the guest.
+
+Phase 1 **auto-sizes** `pcihole64` from the assigned PCI host devices. The value is not exposed as a VMI API.
+
+1. For each passed-through PCI device, inspect `/sys/bus/pci/devices/<bdf>/resource`.
+2. Sum the sizes of BARs marked as 64-bit prefetchable memory resources.
+3. Round the total up using an implementation-defined alignment and safety margin based on the kubevirt-aie baseline.
+4. Emit `<pcihole64 unit='KiB'>...</pcihole64>` on the `pcie-root` controller.
+
+```xml
+<controller type='pci' index='0' model='pcie-root'>
+  <pcihole64 unit='KiB'>...</pcihole64>
+</controller>
+```
+
+The Phase 1 implementation may use platform-aware safety margins or temporary Grace-specific floors while the generic sizing algorithm is refined. These details are intentionally implementation-owned and are not exposed to users as VMI fields or annotations.
+
+If alpha users find a supported Grace topology where the inferred value is insufficient, the preferred fix is to improve KubeVirt's inference logic. A generic user override, if still required after alpha feedback, should be proposed in a follow-up large-BAR VEP rather than added to VEP 199.
+
+---
+
+## Admission Validation
+
+When `GraceIOVirtualization` is enabled, the admission webhook applies the following Phase 1 checks to VMIs that request Grace-class GPU host devices:
+
+| Check | Reason |
+| --- | --- |
+| `PCINUMAAwareTopology` feature gate is enabled | Grace placement reuses the VEP 115 planner; without it, NUMA-aware PCI topology is unavailable. |
+| IOMMUFD prerequisites are configured at the cluster level | Grace passthrough requires the VEP 266 IOMMUFD path. |
+| `spec.architecture` is `arm64` and `spec.domain.machine.type` is `virt` | Grace is ARM64-only and uses the `virt` machine type. |
+| `dedicatedCpuPlacement` is `true` | Required so the planner can build deterministic guest NUMA cells. |
+| Requested host-device resource names map to permitted Grace GPU PCI vendor/device IDs | Prevents Grace handling from silently applying to unrelated devices. |
+
+EGM and mixed GPU+NIC topology remain outside this VEP. GB/VR vCMDQ availability is checked on the selected node at launch, not inferred from an additional PCI ID.
+
+Admission validation is intentionally limited to information available before the VMI is scheduled. Host-specific discovery failures (for example missing GI sysfs data on a selected node, unreadable BAR resources, or incomplete distance vectors) are reported by `virt-launcher` during domain conversion.
+Those failures should be surfaced with actionable events and logs. Grace platform defaults may be used only for explicitly documented alpha fallback paths such as GI grouping or distance construction; IOMMUFD availability is not optional for the Phase 1 guest contract.
+
+---
 
 ## API Examples
 
-Explicit enablement is valid during Alpha and Beta. Both example IDs are already
-built in; they demonstrate accepted redundancy, not a required configuration.
-Only add other IDs for hardware whose compatibility you have established.
+### KubeVirt Configuration
+
+Enable the Grace baseline and its dependencies on the cluster:
 
 ```yaml
 apiVersion: kubevirt.io/v1
@@ -236,24 +331,23 @@ spec:
         - IOMMUFD
     nvidiaArmIOVirtualization:
       additionalPCIDeviceIDs:
-        - "10DE:3041"
-        - "10DE:307F"
+        - "10DE:3041" # Already built in; redundant entries are accepted.
 ```
 
-A Grace Blackwell VMI using an existing permitted GPU resource and PVC. The node
-must have sufficient 512 MiB hugepages and the required launcher/host stack.
-SMMUv3/CMDQV, GI topology, and MMIO sizing are inferred; no user annotation opts in.
+### Grace Baseline VMI (single representative example)
+
+A representative Grace Blackwell VMI using the standard host device API. No user activation annotation, EGM, or SR-IOV NICs are required. SMMUv3, GI cells, and the 64-bit PCI hole are populated by `virt-launcher`; the v1.11 extension also enables vCMDQ. The node must provide the requested hugepages and qualified host/launcher stack.
 
 ```yaml
 apiVersion: kubevirt.io/v1
 kind: VirtualMachineInstance
 metadata:
-  name: nvidia-arm-example
+  name: grace-baseline
 spec:
   architecture: arm64
   domain:
     cpu:
-      cores: 8
+      cores: 60
       model: host-passthrough
       dedicatedCpuPlacement: true
       numa:
@@ -262,12 +356,12 @@ spec:
       autoattachGraphicsDevice: false
       autoattachMemBalloon: false
       disks:
-        - name: rootdisk
-          disk:
+        - disk:
             bus: virtio
+          name: rootdisk
       hostDevices:
-        - name: gpu
-          deviceName: nvidia.com/GB100_HGX_GB200
+        - deviceName: nvidia.com/GB100_HGX_GB200
+          name: gpu1
     firmware:
       bootloader:
         efi:
@@ -275,142 +369,125 @@ spec:
     machine:
       type: virt
     memory:
-      guest: 8Gi
+      guest: 16Gi
       hugepages:
         pageSize: 512Mi
     resources:
       requests:
-        memory: 8Gi
+        memory: 16Gi
   volumes:
     - name: rootdisk
       persistentVolumeClaim:
         claimName: pvc-rootdisk
 ```
 
+The same inferred guest contract applies to Vera Rubin after separate platform qualification. EGM-backed and mixed GPU+NIC examples remain outside scope.
+
+---
+
 ## Schema Changes
 
-Add the optional KubeVirt configuration object/list defined above. No new
-user-configurable VMI spec fields or activation annotations are introduced;
-the server-owned admission record is an internal, versioned compatibility surface.
-Libvirt XML structs are internal implementation details, not new VMI API.
+The v1.11 update adds the optional `spec.configuration.nvidiaArmIOVirtualization.additionalPCIDeviceIDs` configuration defined above. It adds no user-configurable VMI spec fields or activation annotations. The server-owned admission record is an internal, versioned compatibility surface; the gate alias does not introduce a CR-field alias.
+
+The implementation emits or consumes the following libvirt domain XML as internal domain-generation behavior. These XML elements are not exposed as VMI API:
+
+| Domain XML | Ownership | Purpose |
+| --- | --- | --- |
+| `<iommu model='smmuv3'>` with `<driver pciBus='...' .../>` | VEP 199; validated in the downstream kubevirt-aie baseline | Emits guest-visible SMMUv3 instances for PCIe buses carrying assigned Grace GPUs. |
+| `<acpi nodeset='...'>` | VEP 199 | Binds each Grace GPU `<hostdev>` to the derived guest GI NUMA cell range. |
+| `<pcihole64 unit='KiB'>` | VEP 199 behavior using existing domain XML support | Sets the auto-sized 64-bit PCI MMIO aperture for large GPU BARs. |
+| `<distances>` and NUMA `<cell>` attributes | VEP 115, consumed and extended by VEP 199 for Grace GI cells. | Expresses guest NUMA cells and remapped distance vectors, including Grace GI cells. |
+| `<iommufd enabled='yes' fdgroup='...'/>` | VEP 266 | Provides the generic IOMMUFD domain binding consumed by Grace host devices. |
+
+If an upstream implementation lacks any required internal libvirt XML structs, those structs may be added to `virtwrap/api/schema.go` as implementation detail. They do not create a new VMI API surface.
+
+---
 
 ## Alternatives
 
-- Fixed GI/distance/MMIO constants: simpler but do not generalize across platforms;
-  retain only documented, qualified discovery fallbacks.
-- Per-VMI topology/MMIO overrides: expose implementation details and duplicate
-  inference; a generic MMIO override can be considered separately if needed.
-- Separate Grace/Vera gates: duplicate a shared guest contract. One logical gate
-  with host-specific handling preserves a consistent operator surface.
-- Separate IOMMUFD plumbing: duplicates VEP 266's native allocation/FD transport.
+- **Hardcoded GI and distance constants in KubeVirt.** Earlier drafts encoded fixed values, such as 8 GI nodes per GPU and a fixed 10/11/40/80/120 NUMA distance pattern. As part of this VEP contract, Phase 1 treats host discovery as the source of truth. Any hardcoded Grace values are limited to implementation-owned fallback behavior for known platform gaps and are not part of the user-facing API or guest contract. see [ACPI Generic Initiator Guest Topology](#acpi-generic-initiator-guest-topology)
 
-## Does it belong to core KubeVirt?
+- **User-controlled `pcihole64` override as the Phase 1 API.** Earlier drafts exposed a VMI annotation to override the 64-bit PCI MMIO aperture. The AIE working group discussion favored an inference-first model: KubeVirt should own known Grace large-BAR sizing behavior instead of requiring users to discover and apply per-VM workarounds. VEP 199 therefore does not add a user-facing `pcihole64` field or annotation. If alpha feedback shows that a generic override is still required, it should be proposed in a follow-up large-BAR VEP rather than added to the Grace-specific Phase 1 contract.
 
-Admission, allocation, and domain generation must enforce one device contract.
-An external controller would duplicate these checks and race the launch path.
-Plugins can select launcher images, and HCO/vendor operators can prepare/configure
-the stack; they do not replace native device and domain-consistency enforcement.
+- **Grace-specific IOMMUFD plumbing in this VEP.** Earlier drafts described IOMMUFD allocation, FD transport, and per-`<hostdev>` driver semantics. These mechanisms are generic host-device infrastructure and are now owned by [VEP 266](https://github.com/kubevirt/enhancements/issues/266). VEP 199 consumes the VEP 266 IOMMUFD path and limits itself to the Grace-specific guest platform contract built on top of it.
+
+---
 
 ## Scalability
 
-For P effective IDs, D assigned devices, H host NUMA nodes, and N guest cells:
-cache an O(P) ID set; identity/BAR discovery uses O(D) groups of local reads;
-GI correlation can cost O(D*H), and the distance matrix is O(N^2).
-The persisted record is O(D); the launch snapshot/RPC is O(P+D).
-Reuse existing config watches/caches with no per-device API calls, new controller,
-or polling loop. Measure discovery/metadata bounds at the supported maximum
-GPU/NUMA topology before Beta.
+Phase 1 inherits most of its scalability profile from the building blocks it depends on: VEP 115 handles NUMA-aware PCI placement, and VEP 266 handles host device binding and IOMMUFD FD delivery.
+
+For each VMI, Grace-specific work is local to the assigned host devices and the host NUMA/sysfs topology discovered by `virt-launcher`. Guest GI/NUMA cells scale with the discovered Grace GPU topology and host GI grouping. The auto-sized `pcihole64` value scales with the aggregate 64-bit prefetchable BAR footprint of the passed-through devices plus any implementation-owned platform margin.
+
+VEP 199 does not introduce new control-plane or data-plane components. It adds admission checks and domain conversion behavior on top of the existing KubeVirt components and the VEP 115 / VEP 266 mechanisms.
+
+The additional ID set costs O(P), the admission record O(D), and the launch snapshot O(P+D), for P effective IDs and D assigned devices. Reuse configuration caches; no per-device API calls or new polling loop. Measure discovery and metadata bounds at the maximum supported GPU/NUMA topology before Beta.
+
+## Does it belong to core KubeVirt?
+
+Admission, allocation, and domain generation enforce one device contract. External controllers would duplicate these checks and race launch; launcher-image plugins and vendor operators do not replace native enforcement.
 
 ## Update/Rollback Compatibility
 
-- Gates/ID changes leave running domains unchanged; each new launch uses its
-  captured configuration snapshot. A disabled logical gate rejects/fails eligible
-  requests rather than silently dropping topology. Unrelated devices are unaffected.
-- During version skew use the old gate spelling for enables/disables; migrate to
-  the canonical spelling only after all relevant components/retained launchers
-  support it. The Beta default transition is separate from renaming.
-- Enable configurable IDs only after admission, controller, handler, launch RPC,
-  and launcher support the record. Existing built-in Alpha VMIs can be verified
-  without it; additional-ID workloads cannot use an old launcher that ignores it.
-  Stop/recreate affected VMIs on compatible launchers before enabling the API.
-- Before rollback, remove the new CR object, restore the old gate spelling in
-  enable/disable lists, and confirm workload IDs are built in on the target.
-  Halt/recreate incompatible VMIs through supported admission; never strip the
-  record to bypass enforcement. Unknown record versions fail closed.
-- An alias does not confer hardware/stack support on an older release. Keep
-  versioned metadata readers and do not rename/remove Beta configuration fields.
+- Gates/ID changes leave running domains unchanged; each new launch uses its captured configuration snapshot. A disabled logical gate rejects/fails eligible requests rather than silently dropping topology. Unrelated devices are unaffected.
+- During version skew use the old gate spelling for enables/disables; migrate to the canonical spelling only after all relevant components/retained launchers support it. The Beta default transition is separate from renaming.
+- Enable configurable IDs only after admission, controller, handler, launch RPC, and launcher support the record. Existing built-in Alpha VMIs can be verified without it; additional-ID workloads cannot use an old launcher that ignores it. Stop/recreate affected VMIs on compatible launchers before enabling the API.
+- Before rollback, remove the new CR object, restore the old gate spelling in enable/disable lists, and confirm workload IDs are built in on the target. Halt/recreate incompatible VMIs through supported admission; never strip the record to bypass enforcement. Unknown record versions fail closed.
+- An alias does not confer hardware/stack support on an older release. Keep versioned metadata readers and do not rename/remove Beta configuration fields.
 
 ## Functional Testing Approach
 
-Unit/integration coverage must exercise gate aliases/defaults/conflicts; ID
-validation and built-in deduplication across upgrades; record ownership/versioning;
-removal before classification and between classification/conversion; removal
-after snapshot capture; changed permissions, missing aliases, and uninitialized
-configuration. Cover GI remapping/partial assignment, distances, BAR overflow,
-GB/VR CMDQV, Hopper omission, and preserved unsupported-stack errors without fallback.
+### Unit tests
 
-Run boot/BAR/NUMA/IOMMUFD/GPU-driver/CUDA-context/workload checks independently on
-Hopper, GB200, GB300, and Vera. Include supported multi-GPU/partial assignment,
-stop/start, host reboot/recovery, maximum topology, and unaffected generic devices.
-Exercise supported upgrade/rollback skew, retained launchers, the Beta default
-transition, and missing-record Alpha VMIs. Record exact firmware, kernel, launcher,
-QEMU/libvirt, and driver versions plus coverage exclusions.
+- SMMUv3 emission: one `<iommu model='smmuv3'>` per Grace GPU bus, with `accel='on'`; test GB/VR CMDQV, Hopper omission, SMMU auto-detection, and unsupported-stack failures without silent fallback.
+- GI discovery from sysfs fixtures: per-GPU GI grouping, deterministic remapping onto guest cell IDs, behavior under partial GPU passthrough, and the documented fallback path.
+- Distance matrix construction from host distance vectors and the host-to-guest cell mapping.
+- `pcihole64` auto-sizing from synthetic `/sys/bus/pci/devices/<bdf>/resource` fixtures, including platform-aware alignment margins or floors.
+- Admission webhook: each Phase 1 rule is exercised in both accept and reject directions.
 
-Alpha experimental coverage is not CI-gating. Beta/GA require maintained CI-gating
-coverage, hardware infrastructure/owners, and negative/upgrade cases. Engineering
-sessions do not replace release qualification or CI.
+- Gate aliases/defaults/conflicts, normalized ID validation and upgrade-safe deduplication, admission-record ownership/versioning, ID removal before/after launch snapshot capture, changed permissions, missing aliases, and uninitialized configuration.
+
+### End-to-end tests
+
+- On Grace hardware (Hopper and/or Blackwell): VMI boots, the in-guest NVIDIA driver initializes, and `nvidia-smi` reports the passed-through GPUs.
+- With `GraceIOVirtualization` disabled, Grace VMIs are rejected by admission. The validated reference behavior is the kubevirt-aie test suite that landed with [kubevirt-aie#10](https://github.com/kubevirt/kubevirt-aie/pull/10).
+
+- Independently qualify Hopper, GB200, GB300, and Vera: boot, BAR/NUMA/IOMMUFD, driver/CUDA workloads, partial/multi-GPU assignment, stop/start, reboot/recovery, maximum topology, and unaffected generic devices. Exercise version skew, retained launchers, missing-record Alpha VMIs, Beta defaults/opt-outs, and rollback; record exact firmware/kernel/launcher/QEMU/libvirt/driver versions and exclusions.
 
 ## Implementation History
 
-- v1.9 Alpha: original `GraceIOVirtualization` baseline; core PRs
-  [#17886](https://github.com/kubevirt/kubevirt/pull/17886),
-  [#17891](https://github.com/kubevirt/kubevirt/pull/17891),
-  [#17998](https://github.com/kubevirt/kubevirt/pull/17998),
-  [#18011](https://github.com/kubevirt/kubevirt/pull/18011),
-  [#18299](https://github.com/kubevirt/kubevirt/pull/18299),
-  [#18316](https://github.com/kubevirt/kubevirt/pull/18316),
-  [#18474](https://github.com/kubevirt/kubevirt/pull/18474).
-- 2026-08-18/20: AIE #74/#75 merged auto-SMMU/CMDQV into `release-1.9-aie-nv`;
-  fork merges do not establish upstream consumption.
-- 2026-09-10: this update initially proposed additional PCI IDs.
-- 2026-09-15: upstream [#19070](https://github.com/kubevirt/kubevirt/pull/19070)
-  merged Vera `10de:3041` recognition under the existing Alpha gate.
-- 2026-11-23: this update added auto-SMMU/CMDQV proposals.
-- 2026-12-03: shared Grace/Vera contract, generic names, launch consistency,
-  alias semantics, and v1.11 Beta criteria. Implementation remains follow-up work.
+- v1.9 Alpha: original `GraceIOVirtualization` baseline; core PRs [#17886](https://github.com/kubevirt/kubevirt/pull/17886), [#17891](https://github.com/kubevirt/kubevirt/pull/17891), [#17998](https://github.com/kubevirt/kubevirt/pull/17998), [#18011](https://github.com/kubevirt/kubevirt/pull/18011), [#18299](https://github.com/kubevirt/kubevirt/pull/18299), [#18316](https://github.com/kubevirt/kubevirt/pull/18316), [#18474](https://github.com/kubevirt/kubevirt/pull/18474).
+- 2026-08-18/20: AIE #74/#75 merged auto-SMMU/CMDQV into `release-1.9-aie-nv`; fork merges do not establish upstream consumption.
+- 2026-09-15: upstream [#19070](https://github.com/kubevirt/kubevirt/pull/19070) merged Vera `10de:3041` recognition under the existing Alpha gate.
+- 2026-12-03: shared Grace/Vera contract, generic names, launch consistency, alias semantics, and v1.11 Beta criteria. Implementation remains follow-up work.
+
+## Platform Prerequisites
+
+Hosts must provide SMMUv3 nested translation, discoverable GI topology, and the required VFIO/IOMMUFD operations. Linux 6.2 and libvirt 12.2 are generic IOMMUFD floors, not sufficient platform-enablement versions. The launcher must provide per-bus SMMUv3, hostdev GI association, large apertures, and host SMMU property discovery; GB/VR additionally require working host/QEMU CMDQV and libvirt XML support. Qualified GB/VR deployments require prepared CPU/NUMA placement and hugepages matching the VMI request.
+
+AIE #74/#75 reference QEMU `10.1.0-25.el10nv` and libvirt `12.5.0-1.el10nv`. These identify a fork stack, not support in every similarly versioned upstream build. Before Beta, required changes must be accepted and consumed by the upstream launcher, with an exact qualified stack matrix in operator documentation.
 
 ## Graduation Requirements
 
-### Alpha (v1.9 historical baseline)
+### Alpha (v1.9)
 
-Original `GraceIOVirtualization` gate off by default; baseline admission/conversion,
-unit tests, and initial hardware coverage. New names/configuration/record and
-auto-SMMU/CMDQV extensions are not retroactive v1.9 completion claims.
+- `GraceIOVirtualization` feature gate implemented and off by default.
+- Phase 1 guest contract emitted by `virt-launcher` for Grace VMIs as described in this VEP.
+- Admission validation enforced as described in [Admission Validation](#admission-validation).
+- Unit tests for each Phase 1 component.
+- End-to-end tests on Grace hardware that boot a Grace VMI and validate the in-guest NVIDIA driver brings up the GPU.
 
 ### Beta (v1.11)
 
-- Contract implemented/merged upstream; lower-layer support accepted and consumed
-  by the launcher. Record implementation, docs, CI, and evidence links in
-  [tracker #199](https://github.com/kubevirt/enhancements/issues/199) before the code-stage bump.
-- Shared gate evaluator, warnings, configuration/record ownership and transport,
-  ID-change semantics, and supported upgrade/rollback boundaries validated.
-- Independent Hopper/GB200/GB300/Vera qualification, required GB/VR CMDQV, lifecycle
-  and negative coverage, and documented stack/topology limits. Reduced platform
-  scope needs an explicit VEP update before promotion.
+- Contract implemented/merged upstream; lower-layer support accepted and consumed by the launcher. Record implementation, docs, CI, and evidence links in [tracker #199](https://github.com/kubevirt/enhancements/issues/199) before the code-stage bump. Alpha experimental coverage is not CI-gating.
+- Shared gate evaluator, warnings, configuration/record ownership and transport, ID-change semantics, and supported upgrade/rollback boundaries validated.
+- Independent Hopper/GB200/GB300/Vera qualification, required GB/VR CMDQV, lifecycle and negative coverage, and documented stack/topology limits. Reduced platform scope needs an explicit VEP update before promotion.
 - Maintained CI-gating coverage and operator/user-guide documentation.
 
 #### On-By-Default Readiness
 
-Beta defaults the logical gate on while preserving explicit disables under either
-name unless explicitly enabled. Dependency gates retain their own lifecycles.
-Only eligible requests enter this path; missing prerequisites cause clear errors.
-Upgrade tests must cover Alpha opt-ins, Beta opt-outs/default transition, retained
-launchers, and rollback without losing required topology or record enforcement.
+Beta defaults the logical gate on while preserving explicit disables under either name unless explicitly enabled. Dependency gates retain their own lifecycles. Only eligible requests enter this path; missing prerequisites cause clear errors. Upgrade tests must cover Alpha opt-ins, Beta opt-outs/default transition, retained launchers, and rollback without losing required topology or record enforcement.
 
 ### GA
 
-The shared behavior is always active for eligible requests; gates no longer
-control it. Require stable Hopper/GB200/GB300/Vera operation, maintained CI,
-operational feedback and recovery/upgrade evidence, documented limits, and no
-critical unresolved regressions. Define alias-retirement/internal-metadata
-compatibility policy; no Beta configuration fields may be renamed or removed.
+The shared behavior is always active for eligible requests; gates no longer control it. Require stable Hopper/GB200/GB300/Vera operation, maintained CI, operational feedback and recovery/upgrade evidence, documented limits, and no critical unresolved regressions. Define alias-retirement/internal-metadata compatibility policy; no Beta configuration fields may be renamed or removed.
