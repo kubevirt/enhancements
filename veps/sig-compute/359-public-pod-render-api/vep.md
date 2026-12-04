@@ -217,26 +217,24 @@ have zero-value defaults.
 
 ### Architecture and Long-term Vision
 
-The package introduces two interfaces to enable proper decoupling:
+v1.10 shipped one exported rendering interface and kept configuration on
+`Options`:
 
-- **`RenderConfig`** — a minimal interface capturing only the configuration
-  methods needed by the rendering pipeline.
-- **`ManifestRenderer`** — an interface responsible for producing the final Pod
-  manifest from a `VirtualMachineInstance`.
+- **`ManifestRenderer`** produces the virt-launcher Pod from a prepared
+  VirtualMachineInstance. `LaunchManifest` calls it. `*services.TemplateService`
+  satisfies it.
+- **`Options`** is the public offline configuration. `newOfflineConfig` builds
+  an unexported `offlineConfig` from those values. That object supplies the
+  methods `pkg/defaults`, the VMI mutator, and `TemplateService` already
+  accept. It uses no informers and no Kubernetes client.
 
-These interfaces allow the render module to avoid direct dependencies on
-internal KubeVirt components where possible. `RenderConfig` captures the
-configuration values needed by the rendering pipeline (feature gates, machine
-types, resource defaults, network settings). `ManifestRenderer` is responsible
-for producing the final Pod manifest.
+There is no exported `RenderConfig` interface. The earlier sketch of one config
+interface became `Options` plus those consumer interfaces.
+`*virtconfig.ClusterConfig` satisfies the consumer interfaces, so the
+in-cluster path does not need an adapter.
 
-The existing `*virtconfig.ClusterConfig` and `*services.TemplateService`
-satisfy these interfaces without adapters, so virt-controller's existing code
-path continues to work unchanged. For offline use, the render module provides
-its own lightweight `RenderConfig` implementation built from `Options` values
-— no informers, goroutines, or Kubernetes client required. The specific
-interface methods are defined in the implementation and may evolve as the
-module matures.
+`pkg/render` still imports `pkg/virt-config` for the `Default*` constants and
+`GetHypervisorFromKvConfig`. Dropping that import is Beta work.
 
 #### Current State (Short-term)
 
@@ -418,11 +416,11 @@ or controllers.
   - Multiple network interfaces (Pod network, Multus)
   - CPU/memory resource requests
   - GPU and host device passthrough
-- **Equivalence tests**: For each test case, verify that the Pod produced by
-  `render.PodFromVMI(vmi, opts)` matches the Pod produced by directly calling
-  `TemplateService.RenderLaunchManifest(vmi)` after applying the same defaults
-  and mutations. This ensures the public API does not silently diverge from the
-  internal pipeline.
+- **Equivalence tests**: `pkg/render/render_test.go` compares `PodFromVMI`
+  with `ApplyNewVMIMutations` plus `TemplateService.RenderLaunchManifest` for
+  one container-disk VMI, ignoring QEMU timeout jitter. Beta adds a check that
+  fails when virt-controller's VM preparation and the offline preparation
+  diverge. The container-disk comparison does not cover that path.
 - **Regression tests**: A golden-file test suite that captures the rendered Pod
   YAML for a set of canonical VM definitions. Changes to the output are flagged
   for review, ensuring that internal refactoring does not accidentally alter the
@@ -436,10 +434,10 @@ or controllers.
 ### v1.10 (Alpha)
 
 - [#19233](https://github.com/kubevirt/kubevirt/pull/19233) decouples defaults, mutators, and TemplateService from `*virtconfig.ClusterConfig`.
-- [#19234](https://github.com/kubevirt/kubevirt/pull/19234) adds `pkg/render`. virt-controller uses `NewVMI`. `PodFromVM` and `PodFromVMI` render a Pod with no cluster.
+- [#19234](https://github.com/kubevirt/kubevirt/pull/19234) adds `pkg/render`. virt-controller uses `NewVMI`. `PodFromVM` and `PodFromVMI` render a Pod with no cluster. `ManifestRenderer` is the exported Pod-rendering interface. Offline configuration is `Options`; `offlineConfig` is unexported.
 - [#19385](https://github.com/kubevirt/kubevirt/pull/19385) applies caller-supplied instancetype and preference specs offline. `inferFromVolume` is rejected.
 
-The package is still `kubevirt.io/kubevirt/pkg/render`. The user-guide page is not written yet.
+The package is still `kubevirt.io/kubevirt/pkg/render`. The user-guide page is not written yet. That page is a Beta requirement.
 
 ### v1.11 (Beta)
 
@@ -447,9 +445,10 @@ Target: make the offline and in-cluster preparation one shared flow, and finish 
 
 - Online and offline renderers that share VM-to-VMI preparation. virt-controller uses the online renderer and does not call the offline `VMIFromVM`. Sketch: [#19565](https://github.com/kubevirt/kubevirt/pull/19565).
 - Drop the direct `pkg/virt-config` dependency from `pkg/render`.
-- Equivalence test that fails when the online and offline VMI preparation diverge.
+- Equivalence test that fails when the online and offline VMI preparation diverge. The existing container-disk comparison does not cover the controller start path.
 - `TemplateService` uses `status.runtimeUser` as the Pod UID.
 - One `ApplyToVMI` implementation under `pkg/instancetype`, used by the controller and by offline render.
+- Basic documentation added to the kubevirt.io user guide.
 
 Moving the package to `staging/src/kubevirt.io/render` stays a GA item.
 
@@ -462,18 +461,28 @@ Moving the package to `staging/src/kubevirt.io/render` stays a GA item.
   `DisabledFeatureGates`), export image, and run-as user
 - [X] Unit tests cover common VM configurations (ContainerDisk, PVC, HostDisk,
   CloudInit, multiple networks)
-- [ ] Basic documentation added to kubevirt.io user guide
+- [X] `ManifestRenderer` defined and used by `LaunchManifest`.
+  `*services.TemplateService` satisfies it
+- [X] Downstream packages (`pkg/defaults`, mutators, `TemplateService`)
+  accept configuration interfaces instead of concrete `*ClusterConfig`
+- [X] Offline configuration is built from `Options` (`offlineConfig`, no
+  informers or Kubernetes client). The public type is `Options`, not an
+  exported `RenderConfig`
 
 ### Beta
 
-- [ ] `RenderConfig` and `ManifestRenderer` interfaces defined and used by
-  the rendering pipeline
-- [ ] Downstream packages (`pkg/defaults`, `mutators`, `TemplateService`)
-  refactored to accept interfaces instead of concrete `*ClusterConfig`
-- [ ] Offline `RenderConfig` implementation provided (built from `Options`,
-  no informers or Kubernetes client required)
-- [ ] Render package no longer depends on `pkg/virt-config` directly
-- [ ] Equivalence test verifying offline and online paths produce the same Pod
+- [ ] Basic documentation added to the kubevirt.io user guide
+- [ ] `pkg/render` no longer imports `pkg/virt-config`. It still uses the
+  `Default*` constants and `GetHypervisorFromKvConfig`
+- [ ] Online and offline VM-to-VMI preparation is one shared flow.
+  virt-controller uses the online renderer and does not call the offline
+  `VMIFromVM`. Sketch: [#19565](https://github.com/kubevirt/kubevirt/pull/19565)
+- [ ] Equivalence test that fails when that shared preparation diverges.
+  The container-disk comparison in `pkg/render/render_test.go` does not
+  cover the controller start path
+- [ ] `TemplateService` uses `status.runtimeUser` as the Pod UID
+- [ ] One `ApplyToVMI` implementation under `pkg/instancetype`, used by the
+  controller and by offline render
 
 ### GA
 
