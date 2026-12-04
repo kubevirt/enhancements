@@ -1,11 +1,11 @@
-# VEP #41: Object Graph API for VM Dependencies
+# VEP #41: Object Graph Library for VM Dependencies
 
 ## VEP Status Metadata
 
 ### Target releases
 
 - This VEP targets alpha for version: v1.6
-- This VEP targets beta for version:
+- This VEP targets beta for version: not requested yet, see [Graduation Criteria](#graduation-criteria)
 - This VEP targets GA for version:
 
 ### Release Signoff Checklist
@@ -17,302 +17,202 @@ Items marked with (R) are required *prior to targeting to a milestone / release*
 - [ ] (R) Beta target version is explicitly mentioned and approved
 - [ ] (R) GA target version is explicitly mentioned and approved
 
-## **Overview**
+## Overview
 
-This is a proposal to include an `Object Graph` API in KubeVirt to represent VM and VMI dependencies and their relationships.
+This VEP proposes a Go library that lists the objects a VM or VMI needs to be created and to run. The library can later be adapted to support more KubeVirt types such as VirtualMachineTemplates.
 
-## **Motivation**
+In alpha, the graph was a virt-api subresource behind the `ObjectGraph` feature gate. This VEP moves it to a library in a new repository, `kubevirt/kubevirt-object-graph`.
 
-As new features continue to be added to KubeVirt, the graph of objects related to VMs (DataVolumes, PersistentVolumeClaims, InstanceTypes, Preferences, Secrets, ConfigMaps, etc.) continues to expand. Identifying all the objects that a VM depends on for tasks like backup, disaster recovery, or migration can be error-prone. We should simplify this process for users and partners by creating an authoritative way to retrieve a structured object graph.
+## Motivation
 
-## **Goals**
+As new features are added to KubeVirt, the list of objects a VM depends on keeps growing (DataVolumes, PVCs, instancetypes, preferences, Secrets, ConfigMaps, NADs, the backend-storage PVC, etc.). Finding all of them for backup, disaster recovery or migration is error-prone, and currently, every tool that needs them has to write and maintain its own code for it.
 
-- Introduce a new Object Graph API to represent the list of resources a VM or VMI depends on.
-- Expose this API as a subresource of VirtualMachines and VirtualMachineInstances.
-- Provide a flexible and extensible data structure.
-- Allow for basic filtering (present or future).
+The alpha subresource only works for a VM that exists in a live cluster. Many consumers only have a manifest, for example when restoring a deleted VM or checking a GitOps change before applying it. A library that computes the graph from the VM spec and status works for all of them.
 
-## **Non-Goals**
+## Goals
 
+- Provide a library that returns a list of the objects a VM or VMI depends on.
+- Work from a VM manifest, without needing a live VM/VMI.
+- Provide a stable and extensible format that consumers can store and filter.
+- Remove the alpha subresource from kubevirt.
+
+## Non-Goals
+
+- Checking that referenced objects exist.
+- Listing container images.
+- In this VEP, listing resources that can only be found by querying the cluster, such as IPAMClaims. A follow-up may add them, see [Feature Lifecycle Phases](#feature-lifecycle-phases).
+- Listing cluster infrastructure objects such as StorageClasses, PriorityClasses and PersistentVolumes.
 - Reimplementation of existing VM/VMI specs.
-- Building a generic Kubernetes-wide graph system.
 
-## **User Stories**
+## User Stories
 
-1. As a KubeVirt user, I want a clear way to retrieve all VM and VMI-related dependencies.
-2. As a backup partner, I want a way to identify a list of a VM's related objects so I can comprehensively backup and restore everything a VM needs.
-3. As a VM owner, I want to easily define an ACM-discovered application and protect my VM with disaster recovery software.
-4. As a VM owner, I want to migrate my VM from one cluster to another and identify all necessary dependencies for replication.
-5. As a KubeVirt developer, I want a specific place to keep the object graph code updated when I introduce code that changes the relationship of a VM to its dependent objects.
+1. As a KubeVirt user or admin, I want all the dependencies of a VM/VMI, so I can understand and troubleshoot what it needs.
+2. As a backup partner, I want the list of objects related to a VM, so I can back up and restore everything it needs.
+3. As a consumer, I want to filter by lifecycle, optional, or resource type.
+4. As a platform operator, I want to replicate a VM to another cluster and know what to copy.
+5. As a GitOps tool, I want the objects that make up the desired state of a VM, without controller-generated objects.
+6. As a consumer, I want to compute the graph from a manifest (a backed-up VM, or a VM not created yet).
 
-## **Repos**
+## Repos
 
-- [KubeVirt](https://github.com/kubevirt/kubevirt)
-- [KubeVirt Velero Plugin](https://github.com/kubevirt/kubevirt-velero-plugin)
+- [KubeVirt Object Graph](https://github.com/kubevirt/kubevirt-object-graph) (new, owned by sig-storage)
+- [KubeVirt](https://github.com/kubevirt/kubevirt), for the removal of the alpha
 
-## **Design**
+## Design
 
-### API Endpoints
+### Graph representation
 
-```
-/apis/subresources.kubevirt.io/v1/namespaces/{namespace}/virtualmachines/{name}/objectgraph
-/apis/subresources.kubevirt.io/v1/namespaces/{namespace}/virtualmachineinstances/{name}/objectgraph
-```
-
-### Graph Representation
-
-We propose a **Hierarchical Object Graph** to represent dependencies.
-Each object can have child objects, capturing direct relationships between resources (e.g., VM → VMI → Pod → PVC).
-
-#### API Schema
+The graph is a flat, deduplicated list of nodes:
 
 ```go
-// ObjectGraphNode represents an individual node in the graph.
-//
-// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
-type ObjectGraphNode struct {
-	metav1.TypeMeta `json:",inline"`
-	ObjectReference k8sv1.TypedObjectReference `json:"objectReference"`
-	Labels          map[string]string          `json:"labels,omitempty"`
-	// +optional
-	Optional *bool `json:"optional,omitempty"`
-	// +listType=atomic
-	Children []ObjectGraphNode `json:"children,omitempty"`
+type ObjectID struct {
+    Group     string `json:"group"`               // "" for the core group
+    Resource  string `json:"resource"`            // plural, e.g. "persistentvolumeclaims"
+    Kind      string `json:"kind"`                // e.g. "PersistentVolumeClaim"
+    Namespace string `json:"namespace,omitempty"` // "" only for cluster-scoped objects
+    Name      string `json:"name"`                // empty when the name is not known yet
 }
 
-// ObjectGraphOptions holds options for the object graph.
-type ObjectGraphOptions struct {
-	// IncludeOptionalNodes indicates whether to include optional nodes in the graph.
-	// True by default.
-	IncludeOptionalNodes *bool `json:"includeOptionalNodes,omitempty"`
-	// LabelSelector is used to filter nodes in the graph based on their labels.
-	LabelSelector *metav1.LabelSelector `json:"labelSelector,omitempty"`
+type Node struct {
+    ObjectID  `json:",inline"`
+    Lifecycle Lifecycle `json:"lifecycle"` // Persistent or Runtime
+    // Optional is true when KubeVirt can create and run the VM without this object.
+    Optional bool `json:"optional,omitempty"`
+    // ParentRef points to the node a controller creates this object from.
+    ParentRef *ObjectID `json:"parentRef,omitempty"`
+}
+
+type Graph struct {
+    metav1.TypeMeta `json:",inline"` // apiVersion objectgraph.kubevirt.io/v1alpha1, kind ObjectGraph
+    Root  ObjectID `json:"root"`
+    Nodes []Node   `json:"nodes"`
 }
 ```
 
-##### Example Output
+Each object appears once. For example, if one reference is required and another optional, the node will be required.
+
+`lifecycle` tells a backup what to keep. A `Persistent` object holds data or config that is lost if it is not backed up. A `Runtime` object is recreated by KubeVirt when the VM starts, so a backup can skip it.
+
+`optional` matters on restore. Examples of optional objects are a ConfigMap volume marked optional, a DataVolumeTemplate source, which CDI only needs to fill the PVC, and an instancetype whose ControllerRevision is in the graph. A restore check should fail only when a missing node is `Persistent` and not optional.
+
+`parentRef` tells which objects a controller creates, so users do not write them. The VM controller creates the VMI, the DataVolumes from `dataVolumeTemplates`, the instancetype and preference ControllerRevisions and the backend-storage PVC, so these point to the VM. CDI creates a DataVolume's PVC, so it points to the DataVolume. A GitOps tool keeps the nodes without a `parentRef`. A backup still keeps every `Persistent` node, with or without a `parentRef`.
+
+`apiVersion` and `kind` let a stored graph say which format it uses. During alpha the `apiVersion` is `objectgraph.kubevirt.io/v1alpha1` and the format can still change. From beta on, the `apiVersion` changes only on a breaking format change.
+
+### Included resources
+
+The list will evolve organically when new dependencies are included:
+
+- Volumes: PVCs, DataVolumes and their PVCs, ConfigMaps, Secrets, ServiceAccounts, cloud-init Secrets, sysprep Secrets or ConfigMaps, and container disk pull Secrets.
+- The kernel boot container pull Secret.
+- Utility volume and memory dump PVCs, optional.
+- DataVolumeTemplate sources (clone source, DataSource, import credentials and CA ConfigMaps), all optional.
+- Instancetypes, preferences and their ControllerRevisions.
+- Access credential Secrets.
+- The `spec.serviceAccountName` ServiceAccount.
+- DRA claims and claim templates.
+- NetworkAttachmentDefinitions referenced in `spec.networks`.
+- The backend-storage PVC ([VEP #312](../312-declarative-vmstate/vep.md)). Its name comes from the VM status or `spec.virtualMachineState`. When neither has it, the node has an empty name.
+- In VM graphs, the VMI when it exists, as `Runtime`.
+- During a storage migration, the source PVCs from the VM or VMI status.
+
+Volumes hotplugged without `--persist` are only in the VMI. For a running VM, the library builds one graph from both the VM and the VMI.
+
+The library reports the references it does not handle yet, so a consumer can treat the graph as incomplete.
+
+#### Example output
+
+A running VM with a DataVolumeTemplate from a DataSource, a cluster instancetype, a NAD and a backend-storage PVC:
+
 ```json
 {
-  "items": [
-    {
-      "objectReference": {
-        "apiGroup": "kubevirt.io",
-        "kind": "virtualmachineinstances",
-        "name": "vm-cirros-source-ocs",
-        "namespace": "default"
-      },
-      "labels": {},
-      "optional": false,
-      "children": [
-        {
-          "objectReference": {
-            "apiGroup": "",
-            "kind": "pods",
-            "name": "virt-launcher-vm-cirros-source-ocs-frn9h",
-            "namespace": "default"
-          },
-          "labels": {},
-          "optional": false,
-          "children": []
-        }
-      ]
-    },
-    {
-      "objectReference": {
-        "apiGroup": "cdi.kubevirt.io",
-        "kind": "datavolumes",
-        "name": "cirros-dv-source-ocs",
-        "namespace": "default"
-      },
-      "labels": {
-        "type": "storage"
-      },
-      "optional": false,
-      "children": [
-        {
-          "objectReference": {
-            "apiGroup": "",
-            "kind": "persistentvolumeclaims",
-            "name": "cirros-dv-source-ocs",
-            "namespace": "default"
-          },
-          "labels": {
-            "type": "storage"
-          },
-          "optional": false,
-          "children": []
-        }
-      ]
-    }
+  "kind": "ObjectGraph",
+  "apiVersion": "objectgraph.kubevirt.io/v1alpha1",
+  "root": {"group": "kubevirt.io", "resource": "virtualmachines", "kind": "VirtualMachine", "namespace": "ns1", "name": "vm1"},
+  "nodes": [
+    {"group": "apps", "resource": "controllerrevisions", "kind": "ControllerRevision", "namespace": "ns1", "name": "vm1-u1-instancetype-1", "lifecycle": "Persistent",
+     "parentRef": {"group": "kubevirt.io", "resource": "virtualmachines", "kind": "VirtualMachine", "namespace": "ns1", "name": "vm1"}},
+    {"group": "cdi.kubevirt.io", "resource": "datasources", "kind": "DataSource", "namespace": "golden", "name": "fedora", "lifecycle": "Persistent", "optional": true},
+    {"group": "cdi.kubevirt.io", "resource": "datavolumes", "kind": "DataVolume", "namespace": "ns1", "name": "vm1-disk", "lifecycle": "Persistent",
+     "parentRef": {"group": "kubevirt.io", "resource": "virtualmachines", "kind": "VirtualMachine", "namespace": "ns1", "name": "vm1"}},
+    {"group": "instancetype.kubevirt.io", "resource": "virtualmachineclusterinstancetypes", "kind": "VirtualMachineClusterInstancetype", "name": "u1.medium", "lifecycle": "Persistent", "optional": true},
+    {"group": "k8s.cni.cncf.io", "resource": "network-attachment-definitions", "kind": "NetworkAttachmentDefinition", "namespace": "ns1", "name": "br1", "lifecycle": "Persistent"},
+    {"group": "kubevirt.io", "resource": "virtualmachineinstances", "kind": "VirtualMachineInstance", "namespace": "ns1", "name": "vm1", "lifecycle": "Runtime",
+     "parentRef": {"group": "kubevirt.io", "resource": "virtualmachines", "kind": "VirtualMachine", "namespace": "ns1", "name": "vm1"}},
+    {"group": "kubevirt.io", "resource": "virtualmachines", "kind": "VirtualMachine", "namespace": "ns1", "name": "vm1", "lifecycle": "Persistent"},
+    {"group": "", "resource": "persistentvolumeclaims", "kind": "PersistentVolumeClaim", "namespace": "ns1", "name": "persistent-state-for-vm1-abcde", "lifecycle": "Persistent",
+     "parentRef": {"group": "kubevirt.io", "resource": "virtualmachines", "kind": "VirtualMachine", "namespace": "ns1", "name": "vm1"}},
+    {"group": "", "resource": "persistentvolumeclaims", "kind": "PersistentVolumeClaim", "namespace": "ns1", "name": "vm1-disk", "lifecycle": "Persistent",
+     "parentRef": {"group": "cdi.kubevirt.io", "resource": "datavolumes", "kind": "DataVolume", "namespace": "ns1", "name": "vm1-disk"}}
   ]
 }
 ```
 
-### **User Flow**
+### Placement
 
-1. Access the ObjectGraph API through the subresource endpoint for a VM/VMI.
-2. Parse the response and filter unnecessary objects (e.g., in backup scenarios).
-3. Use the retrieved data as needed.
+The library will live in a new repository in the kubevirt org, `kubevirt/kubevirt-object-graph`, owned by sig-storage.
 
-### **Included Resources**
+The alpha subresource, its feature gate and its API types will be removed from kubevirt/kubevirt after the first library release. The virtctl `objectgraph` command can be removed, or changed to build the graph on the client side with the library.
 
-#### Kubevirt-native Resources:
-
-The object graph currently tracks core kubevirt and kubernetes resources that are critical to VM lifecycle and behavior, including:
-
-- **Instance type controllerRevision (`status.instancetypeRef.controllerRevisionRef.Name`)**
-- **Preference controllerRevision (`status.preferenceRef.controllerRevisionRef.Name`)**
-- **VirtualMachineInstance (VMI):** Identified by VM name.  
-  - **Virt-launcher Pod:** Identified by label.
-  - **Volumes**:
-    - **DataVolumes (`spec.template.spec.volumes[*].dataVolume`)**
-    - **PersistentVolumeClaims (`spec.template.spec.volumes[*].persistentVolumeClaim`)**
-    - **ConfigMaps (`spec.template.spec.volumes[*].configMap`)**
-    - **Secrets (`spec.template.spec.volumes[*].secret`)**
-    - **ServiceAccounts (`spec.template.spec.volumes[*].serviceAccount`)**
-    - **MemoryDump (`spec.template.spec.volumes[*].memoryDump`)**
-  - **AccessCredentials**
-    - **SSH Secrets (`spec.template.spec.accessCredentials.sshPublicKey.source.secret`)**
-    - **User Password Secrets (`spec.template.spec.accessCredentials.userPassword.source.secret`)**
-
-**Backend Storage PVC**  
-Identified by the persistent state PVC label.
-
-**Other Resources:**
-- Should optional objects such as `VMExports` or `VMSnapshots` be considered?
-
-#### External Resources
-
-Kubevirt does not own all resources involved in VM operations. Some critical external resources are managed by other components or projects (e.g., Multus, IPAM extensions), but are still essential to VM functionality in operations like backup and restore or cross-cluster live migration.
-
-Examples include network-related resources like **NetworkAttachmentDefinitions** and **IPAMClaims**. These are currently not included in the object graph, primarily to keep kubevirt self-contained. However, in practice, some level of awareness of these resources is necessary to fully support certain VM workflows.
-
-We propose extending the object graph to include selected external resources under well-defined conditions, without importing their dependencies into the core project. Since the object graph is only built when explicitly requested by the user, we believe this is a safe and contained place to introduce support for these additional resources.
-
-To qualify for inclusion, an external resource must meet all of the following criteria:
-
-1. **Relevance**: The resource is directly involved in a kubevirt-supported VM/VMI operation (for example, cross-cluster live migration).
-
-2. **Reference or Ownership**:
-   - The resource is explicitly referenced in the VM/VMI spec (such as NADs in `networks[*]`), **or**
-   - It is defined or handled by a kubevirt-owned project (such as IPAMClaims from [`kubevirt/ipam-extensions`](https://github.com/kubevirt/ipam-extensions)).
-
-3. **Discoverability**: If the resource is not explicitly referenced in the VM spec or status, there must be a reliable and consistent way to associate it with a VM or VMI. For example, using kubevirt-defined labels, as shown in the [`ipam-extensions` controller logic](https://github.com/kubevirt/ipam-extensions/blob/5030f613e1d1aa372e38946686392989500fb79c/pkg/vminetworkscontroller/vmi_controller.go#L95).
-
-4. **No Direct Dependency**: The resource must be accessed via the **dynamic client** as an unstructured object, avoiding any imports of its external dependencies into the kubevirt codebase. External resources should be included via a generic mechanism, ensuring kubevirt does not need to hardcode knowledge of downstream CRDs.
-
-5. **Limited Scope and Knowledge**: The object graph doesn't need to understand these resources in detail, just need access to their metadata to include them. The inclusion logic must remain isolated to the object graph logic and not affect other parts of the kubevirt codebase.
-
-This approach allows us to build a more complete and useful object graph while clearly defining the boundaries around external dependency inclusion. With filtering options, users can choose whether to include these external resources or stick to core kubevirt objects, ensuring flexibility without imposing the external dependencies.
-
-**Provisional Note:** During the alpha phase, the inclusions mentioned on this field will remain experimental. A generic inclusion mechanism will be introduced to enable referencing external resources without hardcoding knowledge of them. This mechanism may evolve or be replaced before Beta.
-
-##### **Alternatives**
-
-If we decide that external dependencies should never be handled by a kubevirt/kubevirt-owned resource, here are some possible paths forward:
-
-1. Exclude external resources like IPAMClaims from the graph
-We could limit the object graph to only core VM-related objects and let integrations handle custom resources separately. If we decide NADs are worth including, this would currently only affect IPAMClaims. This reduces complexity and preserves the self-contained nature of kubevirt.
-
-2. Move the graph to an external repository
-This would provide more separation and flexibility, but it represents a departure from the original VEP and would require deprecating the already merged subresource.
-
-3. Allow user-defined or custom extensions in the graph
-There could be a mechanism for including additional resources on demand. I'm not sure how feasible is this, but it might offer a compromise between flexibility and maintainability.
+The main risk of splitting this out is that KubeVirt can add new reference fields independently of the library. Ideally, the library's CI should catch this. For example, by inspecting the KubeVirt API and failing if a new field is neither handled nor explicitly listed in an exclusion list.
 
 ## Alternatives Considered
 
-### Flat Dependency List
+### Keep the subresource
 
-An alternative was to return a **flat list** of dependent objects without hierarchical relationships.
+The subresource could stay, alone or as a thin wrapper over the library. It only works for VMs in a live cluster and nobody has explicitly asked for an HTTP API, so it may not be worth maintaining in core KubeVirt.
 
-Example schema:
+### Library inside kubevirt/kubevirt
 
-```go
-type ObjectGraphNode struct {
-    ObjectReference k8sv1.TypedObjectReference `json:"objectReference"`
-    Labels          map[string]string          `json:"labels,omitempty"`
-}
-```
+As a package in the main module, consumers would have to import `kubevirt.io/kubevirt`. As a staged module, like `kubevirt.io/api`, an API change and the graph change could land in the same PR, but the graph logic would then be maintained in kubevirt/kubevirt.
 
-Example output:
+### Hierarchical tree (alpha design)
 
-```json
-{
-  "items": [
-    {
-      "objectReference": {
-        "apiGroup": "kubevirt.io",
-        "kind": "VirtualMachineInstance",
-        "name": "vm1",
-        "namespace": "default"
-      }
-    },
-    {
-      "objectReference": {
-        "apiGroup": "",
-        "kind": "Pod",
-        "name": "virt-launcher-vm1",
-        "namespace": "default"
-      }
-    },
-    {
-      "objectReference": {
-        "apiGroup": "cdi.kubevirt.io",
-        "kind": "DataVolume",
-        "name": "dv1",
-        "namespace": "default"
-      }
-    }
-  ]
-}
-```
+The alpha tree duplicated shared objects and nested them inconsistently, so every consumer had to flatten it. A flat list is easier to filter and to store.
 
-We chose the hierarchical representation because:
+### Labels with a label selector
 
-- Dependency relationships between objects are meaningful and should be explicit.
-- Migration, backup, and restore processes often require processing objects in dependency order.
-- Hierarchical graphs allow easier extensibility (for example, marking optional nodes).
-- Flat lists can become complex as the number of dependencies grows.
+Typed `lifecycle` and `optional` fields are clearer than labels, and consumers can filter a Go slice without a selector.
 
-### Other Considerations
+## Scalability
 
-1. **Naming:** Is `ObjectGraph` descriptive enough even if we are returning a flat list of objects? Would `DependencyList` be more accurate?
-2. **Extensibility:** How can we ensure the API is extensible for future enhancements? Should the API be made more intelligent (with fields such as `Optional`) or just rely on labels for extensibility?
-3. **Filtering:** Should the user handle filtering, or should we allow some kind of filtering in the ObjectGraph request?
+Graphs are built on demand in the consumer's process.
 
-## **Scalability**
+## Update/Rollback Compatibility
 
-Each ObjectGraph is scoped to a single VM or VMI, reducing overall load. The graph is generated on-demand by the virt-api server.
+The alpha subresource is removed. There are no changes to the VM or VMI API.
 
-## **Update/Rollback Compatibility**
+## Functional Testing Approach
 
-- Non-intrusive addition via subresources.
-- Safe to introduce and disable per version.
-- No changes to existing APIs or objects.
-- No changes to existing VM/VMI specs.
-  
-## **Functional Testing Approach**
+Unit and functional tests for every node type and for every possible graph root, and ideally, the CI checks described in [Placement](#placement).
 
-- Unit tests to validate graph generation logic
-- E2E tests to ensure the API behaves as expected
+## Implementation History
 
-## **Implementation Phases**
+1. Create `kubevirt/kubevirt-object-graph` from the existing prototype.
+2. First library release.
+3. A consumer adopts the library.
+4. Remove the alpha subresource from kubevirt.
+5. Beta.
 
-1. Implement ObjectGraph types in the API.
-2. Implement virt-api logic to construct and return graphs.
-3. Expose endpoints under VM and VMI subresources.
-4. Add virtctl integration for user access.
+## Graduation Requirements
 
-## **Feature Lifecycle Phases**
+The library will be released as alpha. Beta graduation could be considered once there are:
 
-- **Alpha:**
-  - Initial implementation with basic functionality.
-  - Introduce a generic inclusion mechanism for external resources, ensuring network resources are handled.
-- **Beta:**
-  - Evaluate and refine the generic inclusion mechanism.
-  - Decide whether NADs and IPAMClaims (or other external resources) should be fully included.
-  - Adapt external repos (e.g., Velero plugin) to use the ObjectGraph API.
-- **GA:**
-  - Improvements based on feedback.
+- At least one consumer that uses a tagged library release in place of its own code.
+- Positive feedback about the API from consumers without requiring breaking API changes.
 
+### Beta to GA
+
+- At least one beta release.
+- Feedback from the consumer.
+
+### Feature Lifecycle Phases
+
+- Alpha (v1.6+): virt-api subresource that returns a tree.
+- Beta: the library, with at least one consumer.
+- GA: `v1.0.0`.
+
+Possible follow-ups, each with its own VEP when a consumer needs it:
+
+- An aggregated API that serves graphs for any CRD.
+- External graph providers, in the style of [KEDA external scalers](https://keda.sh/docs/2.21/concepts/external-scalers/), for objects that only a cluster query can find, such as IPAMClaims.
