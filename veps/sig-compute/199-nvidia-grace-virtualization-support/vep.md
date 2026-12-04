@@ -75,7 +75,7 @@ Infrastructure administrators, cloud providers, and platform engineers deploying
 
 ## User Stories
 
-- As a platform engineer, I want to assign one or more Grace GPUs to a VMI using the standard KubeVirt host device API and have KubeVirt configure SMMUv3, GI NUMA cells, and the 64-bit PCI hole automatically.
+- As a platform engineer, I want to assign one or more Grace GPUs to a VMI using `spec.domain.devices.gpus` or `spec.domain.devices.hostDevices` and have KubeVirt configure SMMUv3, GI NUMA cells, and the 64-bit PCI hole automatically.
 - As an infrastructure administrator, I want KubeVirt to reject Grace VMIs that are statically incompatible with the Phase 1 baseline (for example missing feature gates or an unsupported architecture) at admission time rather than at VM boot.
 - As a cluster operator, I want Grace-specific behavior to be off by default and opt-in through a single feature gate so existing non-Grace workloads are unaffected.
 
@@ -93,7 +93,7 @@ Infrastructure administrators, cloud providers, and platform engineers deploying
 
 This VEP follows an **inference-first** model.
 
-Operators do not describe Grace topology in the VMI spec. They request Grace GPUs through the existing host-device flow, and KubeVirt `virt-launcher` derives Grace-specific guest topology from host state at domain conversion time.
+Operators do not describe Grace topology in the VMI spec. They request Grace GPUs through `spec.domain.devices.gpus` or `spec.domain.devices.hostDevices`, and KubeVirt `virt-launcher` derives Grace-specific guest topology from host state at domain conversion time.
 
 | Behavior | Source |
 | --- | --- |
@@ -159,14 +159,14 @@ An ID absent from the launch snapshot fails a recorded request. Removal after ca
 
 A **Grace-class GPU host device** is a PCI host device whose KubeVirt `permittedHostDevices` entry maps the requested `deviceName` to a recognized NVIDIA Grace/Vera GPU PCI vendor/device ID from the built-in table plus configured additional IDs. Resource names such as `nvidia.com/GB100_*` are operator-facing handles, but the classification is based on the underlying PCI vendor/device IDs, not on the resource name string alone.
 
-Admission may use the KubeVirt host-device configuration to determine whether a requested `spec.domain.devices.hostDevices[].deviceName` is Grace-class. During domain conversion, `virt-launcher` must verify the assigned BDF through sysfs, for example `/sys/bus/pci/devices/<bdf>/vendor` and `/sys/bus/pci/devices/<bdf>/device`, before applying Grace-specific topology.
+Admission may use the KubeVirt host-device configuration to determine whether a requested `spec.domain.devices.gpus[].deviceName` or `spec.domain.devices.hostDevices[].deviceName` is Grace-class. During domain conversion, `virt-launcher` must verify the assigned BDF through sysfs, for example `/sys/bus/pci/devices/<bdf>/vendor` and `/sys/bus/pci/devices/<bdf>/device`, before applying Grace-specific topology.
 
 Node labels are not the classification mechanism. They may help scheduling, but Grace activation depends on the feature gate, the requested host-device resource, and runtime verification of the assigned PCI device.
 
 There is **no Grace-specific user-facing VMI API** in Phase 1. Grace handling is activated when all of the following are true:
 
 1. `GraceIOVirtualization` is enabled and the required VEP 115 / VEP 266 prerequisites are configured.
-2. The VMI requests one or more Grace-class GPU host devices through the existing host-device API.
+2. The VMI requests one or more Grace-class PCI GPUs through `spec.domain.devices.gpus` or `spec.domain.devices.hostDevices`. Both paths use the same PCI-ID classification and platform checks.
 3. `virt-launcher` detects a Grace-capable host and matching Grace GPU devices.
 
 No annotation is required to opt a VMI into Grace handling. The previously proposed `alpha.kubevirt.io/graceVirtualization` annotation is removed from this VEP. EGM remains deferred; the v1.11 vCMDQ extension below is inferred from the qualified host profile.
@@ -336,7 +336,7 @@ spec:
 
 ### Grace Baseline VMI (single representative example)
 
-A representative Grace Blackwell VMI using the standard host device API. No user activation annotation, EGM, or SR-IOV NICs are required. SMMUv3, GI cells, and the 64-bit PCI hole are populated by `virt-launcher`; the v1.11 extension also enables vCMDQ. The node must provide the requested hugepages and qualified host/launcher stack.
+A representative Grace Blackwell VMI requesting a physical GPU through `spec.domain.devices.gpus`. Physical PCI GPUs can also be requested through `hostDevices`; `gpus` is not limited to mediated vGPUs. Both paths produce libvirt `<hostdev>` devices, but this VEP covers PCI GPU passthrough only. No user activation annotation, EGM, or SR-IOV NICs are required. SMMUv3, GI cells, and the 64-bit PCI hole are populated by `virt-launcher`; the v1.11 extension also enables vCMDQ. The node must provide the requested hugepages and qualified host/launcher stack.
 
 ```yaml
 apiVersion: kubevirt.io/v1
@@ -359,7 +359,7 @@ spec:
         - disk:
             bus: virtio
           name: rootdisk
-      hostDevices:
+      gpus:
         - deviceName: nvidia.com/GB100_HGX_GB200
           name: gpu1
     firmware:
@@ -443,7 +443,7 @@ Admission, allocation, and domain generation enforce one device contract. Extern
 - GI discovery from sysfs fixtures: per-GPU GI grouping, deterministic remapping onto guest cell IDs, behavior under partial GPU passthrough, and the documented fallback path.
 - Distance matrix construction from host distance vectors and the host-to-guest cell mapping.
 - `pcihole64` auto-sizing from synthetic `/sys/bus/pci/devices/<bdf>/resource` fixtures, including platform-aware alignment margins or floors.
-- Admission webhook: each Phase 1 rule is exercised in both accept and reject directions.
+- Admission webhook: each Phase 1 rule is exercised in both accept and reject directions for `gpus` and `hostDevices` requests; test equivalent PCI-ID classification and required platform handling through both paths.
 
 - Gate aliases/defaults/conflicts, normalized ID validation and upgrade-safe deduplication, admission-record ownership/versioning, ID removal before/after launch snapshot capture, changed permissions, missing aliases, and uninitialized configuration.
 
