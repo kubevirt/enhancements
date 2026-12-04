@@ -4,9 +4,13 @@
 
 ### Target releases
 
-- This VEP targets alpha for version: v1.11
+- This VEP targets alpha for version:
 - This VEP targets beta for version:
 - This VEP targets GA for version:
+
+This proposal is not targeted for v1.11.0. Downstream ownership is being sought;
+no accepting owner or replacement release target has been agreed. Retain the
+design for handoff and replan delivery once ownership is established.
 
 ### Release Signoff Checklist
 
