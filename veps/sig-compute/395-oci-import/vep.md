@@ -5,16 +5,16 @@
 ### Target releases
 
 - This VEP targets alpha for version: v1.10
-- This VEP targets beta for version:
+- This VEP targets beta for version: v1.11
 - This VEP targets GA for version:
 
 ### Release Signoff Checklist
 
 Items marked with (R) are required *prior to targeting to a milestone / release*.
 
-- [ ] (R) Enhancement issue created, which links to VEP dir in [kubevirt/enhancements] (not the initial VEP PR)
-- [ ] (R) Alpha target version is explicitly mentioned and approved
-- [ ] (R) Beta target version is explicitly mentioned and approved
+- [X] (R) Enhancement issue created, which links to VEP dir in [kubevirt/enhancements] (not the initial VEP PR)
+- [X] (R) Alpha target version is explicitly mentioned and approved
+- [X] (R) Beta target version is explicitly mentioned and approved
 - [ ] (R) GA target version is explicitly mentioned and approved
 
 ## Overview
@@ -1069,6 +1069,7 @@ versions it works with:
 * 2026-07-21: Initial proposal. PR: [#396](https://github.com/kubevirt/enhancements/pull/396).
 * 2026-11-23: Updated to match the Phase 2 implementation and the HCO
   bundle.
+* 2026-12-04: Targeted beta for v1.11. PR: [#564](https://github.com/kubevirt/enhancements/pull/564).
 
 ## Graduation Requirements
 
@@ -1076,37 +1077,36 @@ versions it works with:
 
 #### Phase 1: CDI
 
-- [ ] `Layer` field on `DataVolumeSourceRegistry` API
-- [ ] Raw blob handling in importer (no tar extraction for OCI artifact
+- [x] `Layer` field on `DataVolumeSourceRegistry` API
+- [x] Raw blob handling in importer (no tar extraction for OCI artifact
   layers)
-- [ ] Webhook rejects `Layer` + `pullMethod: node`
-- [ ] Unit and functional tests for CDI changes pass
+- [x] Webhook rejects `Layer` + `pullMethod: node`
+- [x] Unit and functional tests for CDI changes pass
 
 #### Phase 2: virt-import
 
-- [ ] `import.kubevirt.io/v1alpha1` API module and generated client published
-- [ ] `VirtualMachineImport` CRD and controller in `kubevirt/virt-import`
-- [ ] `virt-import-fetcher` image and metadata-fetch Job
-- [ ] Import of `VirtualMachines` from OCI artifacts
-- [ ] Import of `VirtualMachineTemplates` from OCI artifacts
-- [ ] Auto-detection of target kind from `artifactType`
-- [ ] Multi-architecture support with single-arch auto-default
-- [ ] Config blob rewriting for PVC name mapping (VM and VMTemplate paths)
-- [ ] Imports resume across controller restarts
-- [ ] Availability controller for `cdi.kubevirt.io` and
+- [x] `import.kubevirt.io/v1alpha1` API module and generated client published
+- [x] `VirtualMachineImport` CRD and controller in `kubevirt/virt-import`
+- [x] `virt-import-fetcher` image and metadata-fetch Job
+- [x] Import of `VirtualMachines` from OCI artifacts
+- [x] Import of `VirtualMachineTemplates` from OCI artifacts
+- [x] Auto-detection of target kind from `artifactType`
+- [x] Multi-architecture support with single-arch auto-default
+- [x] Config blob rewriting for PVC name mapping (VM and VMTemplate paths)
+- [x] Imports resume across controller restarts
+- [x] Availability controller for `cdi.kubevirt.io` and
   `template.kubevirt.io`
-- [ ] Minimum supported CDI version documented with the release
-- [ ] Released manifest bundle installs the component standalone
-- [ ] `virtimportctl` CLI functional
-- [ ] Unit and functional tests pass
-- [ ] Round-trip export/import tested for both VMs and VMTemplates
-- [ ] User-facing documentation for the CRD and `virtimportctl` published
+- [x] Minimum supported CDI version documented with the release
+- [x] Released manifest bundle installs the component standalone
+- [x] `virtimportctl` CLI functional
+- [x] Unit and functional tests pass
+- [x] Round-trip export/import tested for both VMs and VMTemplates
 
 #### Phase 3: HCO
 
-- [ ] `install-hco.yaml` bundle published with each `kubevirt/virt-import`
+- [x] `install-hco.yaml` bundle published with each `kubevirt/virt-import`
   release
-- [ ] HCO deploys the embedded bundle behind the `deployVirtImport` feature
+- [x] HCO deploys the embedded bundle behind the `deployVirtImport` feature
   gate
 
 ### Beta
@@ -1115,6 +1115,7 @@ versions it works with:
 - [ ] `virtimportctl` commands moved into `virtctl` as `virtctl vmimport`,
   and `virtimportctl` dropped
 - [ ] Any API changes based on Alpha feedback incorporated
+- [ ] User-facing documentation for the CRD and `virtimportctl` published
 - [ ] User-facing documentation polished
 
 #### On-By-Default Readiness
