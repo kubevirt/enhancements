@@ -245,6 +245,11 @@ An optional ConfigMap named `kubevirt-guest-device-drivers-config` in
 `kubevirt-observability-controller`'s own namespace, normally shipped by the distributor. Upstream
 does not create it; only an annotated example ships in the controller's docs.
 
+> **Note:** VEP #562 replaces this schema with
+> [`v1alpha3`](../562-guest-driver-packages/vep.md#mapping-schema-v1alpha3), which keeps the device
+> minimums and adds driver packages. `v1alpha2` is rejected from then on, see its
+> [migration](../562-guest-driver-packages/vep.md#enablement-on-upgrade).
+
 - Loaded through a controller-runtime watch. The ClusterRole currently grants only `get` on
   ConfigMaps and needs `list` and `watch` added
 - An explicit schema `version` is required and rejected if unrecognized, so a later change cannot be
@@ -478,6 +483,8 @@ Functional, against a cluster with Linux guests only:
 - 2026-11-23: Alert on drivers below a minimum: [#532](https://github.com/kubevirt/enhancements/pull/532)
 - 2026-11-24: Implemented in kubevirt/kubevirt-observability-controller#38, HCO ConfigMap migrated in
   kubevirt/hyperconverged-cluster-operator#4755
+- 2026-12-18: ConfigMap schema superseded by `v1alpha3` in VEP #562:
+  [#563](https://github.com/kubevirt/enhancements/pull/563)
 
 ## Graduation Requirements
 
@@ -533,4 +540,4 @@ A way to disable it if it misbehaves:
 - [ ] Feedback gathered on the ConfigMap schema, including whether `guest_os_version_id` is granular
       enough or a `guest_os_kernel_release` dimension is needed
 - [ ] TTL refined if operational experience calls for it
-- [ ] ConfigMap schema promoted to `version: v1`, with documented `v1alpha2` compatibility
+- [ ] ConfigMap schema promoted to `version: v1`, with documented `v1alpha3` compatibility
