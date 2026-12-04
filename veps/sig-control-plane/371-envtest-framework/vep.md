@@ -365,7 +365,8 @@ needed.
 
 **CI integration**: The `make test-integration` target runs all integration
 tests on every PR against `main` alongside `make test` (unit tests).
-The job remains non-voting through Beta and excludes release branches. Like
+The job is non-voting during Alpha and becomes a voting pre-merge check before
+Beta graduation; it excludes release branches. Like
 unit tests, the target is wrapped in `hack/dockerized` and runs inside the same build
 container image. The `kube-apiserver` and `etcd` binaries required by
 envtest are baked into that image at a pinned Kubernetes version — the
@@ -463,6 +464,11 @@ Criteria:
   release cycle while still non-voting. Record the observation interval,
   run counts, failures and triage; configuration or elapsed time alone is
   insufficient.
+- [ ] Promote the upstream integration job to a **voting** pre-merge check
+  before Beta graduation, after the non-voting observation period and flake
+  triage. Link the merged job configuration and CI results demonstrating that
+  failures block merge for eligible PRs. Target approval alone does not change
+  CI policy.
 
 Explicitly retarget or agree a criteria change if v1.11.0 cannot meet these
 requirements.
@@ -483,9 +489,9 @@ Build (extended coverage):
 
 Criteria:
 
-- [ ] Promoted to a **voting** pre-merge check once the suite has
-  demonstrated zero flakes across multiple release cycles with a
-  representative test count (Alpha coverage as the baseline).
+- [ ] Retain the **voting** pre-merge check introduced for Beta and demonstrate
+  zero flakes across multiple release cycles with a representative test count
+  (Alpha coverage as the baseline).
 - [ ] Integration tests **required** for PRs introducing new controller
   logic or modifying existing controller behaviour, per the published
   contribution guidelines.
