@@ -34,27 +34,28 @@ This proposal allows stack-specific node operations to be implemented out of tre
 
 ## Relationship to Structured Plugins
 
-The plugin API proposed in this VEP is similar to the Node Hooks in [Structured Plugins](https://github.com/kubevirt/user-guide/blob/main/docs/cluster_admin/plugins.md). We propose to use the same gRPC over UNIX socket approach as the Structured Plugins. However, the two mechanisms differ in the following key aspect, that prevent us from simply designing the proposed plugins as yet another set of Structured Plugin Node Hooks.
+This VEP extends the Node Hooks in [Structured Plugins](https://github.com/kubevirt/user-guide/blob/main/docs/cluster_admin/plugins.md). We propose to reuse the `Plugin` CRD, hook selection, and `NodeHookService.ExecuteNodeHook` API over UNIX sockets. A separate Virt Runtime API is not needed.
 
-1. Structured Plugins' Node Hooks are meant to **add** additional functionality beyond the default logic of virt-handler. This VEP proposes hooks that would **replace** the existing virtualization-oriented functionality.
+The following extensions are needed:
 
-2. Structured Plugins design allows multiple implementations of the same Node Hook. That is not a supported scenario for this VEP. Each plugin API RPC has a specific function and this VEP does not support multiple implementations of that function, called one after the other.
+1. Add `AdjustVMIResources` and `HandleHousekeeping` as independent Node Hooks, called where the existing runtime operations are called today.
+2. Add `GetVirtStackDevices` and `GetNodeLabels` as Node Hooks called during node initialization, without a VMI.
+3. Extend `NodeContext` with the launcher PID, domain spec, and KubeVirt configuration.
 
-3. Structured Plugins Node Hooks are meant to be called during per-VMI reconciliation loop. This VEP proposes RPCs that need to be called during node initialization.
-
-Structured Plugins are orthogonal to the proposed virt-runtime plugin in this VEP. Once the cluster-admin deploys the virt-runtime plugin to provide stack-specific functionality to virt-handler, they can still extend that functionality using Structured Plugins' Node Hooks.
+For VMIs created on an alternate virtualization stack, the new resource and housekeeping hooks replace the in-tree runtime operations. The default Libvirt/QEMU implementation remains in-tree.
+Missing runtime hooks for an alternate-stack VMI are skipped entirely (with a warning), not treated as a fallback to Libvirt/QEMU or an error condition. Some virtualization stacks might not need to implement these hooks.
 
 ## Design
 
 This follow-up to [VEP 82](../82-plugin-virtstack/vep.md) moves
-virtualization-stack-specific node operations by the `virt-handler` behind a runtime plugin.
+virtualization-stack-specific node operations by the `virt-handler` behind Structured Plugins' Node Hooks.
 
 ![alt text](image.png)
 
 ### Deployment and responsibilities
 
 **The Runtime Plugin is deployed as a privileged DaemonSet**, with one pod
-on each node. It serves gRPC over a local UNIX socket.
+on each node. It implements the Structured Plugins' `NodeHookService` over a local UNIX socket.
 
 | Component | Responsibility |
 | --- | --- |
@@ -74,45 +75,67 @@ launcher through the existing Command API. The Notify API, `api.Domain`, and
 
 ### Registration and socket discovery
 
-Use the cluster-scoped `VirtualizationStackPlugin` CRD proposed by VEP #82.
-The cluster admin declares the name of the UNIX socket which the runtime is listening on.
+Use the cluster-scoped `Plugin` CRD. The cluster admin declares the UNIX socket and permitted hook points.
+All four hook points are declared under `nodeHooks`.
 
 ```yaml
-apiVersion: virstackplugin.kubevirt.io/v1alpha1
-kind: VirtualizationStackPlugin
+apiVersion: plugin.kubevirt.io/v1alpha1
+kind: Plugin
 metadata:
   name: cloud-hypervisor-mshv
 spec:
-  ...
-  runtime:
-    socketName: cloud-hypervisor-mshv-runtime.sock
-  ...
+  nodeHooks:
+    - socket: /var/run/kubevirt/plugins/cloud-hypervisor-mshv.sock
+      permittedHooks:
+        - GetVirtStackDevices
+        - GetNodeLabels
+    - socket: /var/run/kubevirt/plugins/cloud-hypervisor-mshv.sock
+      permittedHooks:
+        - AdjustVMIResources
+        - HandleHousekeeping
+      condition: <CEL expression selecting this stack's VMIs>
 ```
 
-Proposed host socket directory: `/var/run/kubevirt/virt-runtime/`.
-Both `virt-handler` and the plugin mount it through `hostPath`. `virt-handler` looks for the socket declared in the `VirtualizationStackPlugin` CR and connects to it.
+Both `virt-handler` and the plugin mount the socket directory through a shared volume.
+The existing Node Hook manager reads the `Plugin` resources and connects to their declared sockets.
 
-### Virt Runtime API
+### Hook points
 
-The Virt Runtime API consists of 4 RPCs.
+The following hook points use the shared `ExecuteNodeHook` RPC.
+The `virt-handler` core invokes these hooks only if the `PluggableVirtualizationStack` FG is enabled.
 
-| RPC | Purpose |
+| Hook point | Purpose |
 | --- | --- |
 | `GetVirtStackDevices` | Return a list of devices that need to be added to the virt-launcher pod (e.g., `/dev/kvm`, `/dev/userfaultd`). |
 | `GetNodeLabels` | Return opaque node-label key/value pairs. |
 | `AdjustVMIResources` | Apply backend-specific VM resource adjustments before starting VM or before operations like VFIO device hotplug. |
-| `HandleHousekeepingResources` | Configure supporting VM processes and threads after VM has started and all process/threads are created. |
+| `HandleHousekeeping` | Configure supporting VM processes and threads after VM synchronization. |
 
-The 1st two RPCs are called during Node Initialization. The last 2 RPCs are called in the VM reconciliation loop.
+The 1st two hooks are called during Node Initialization. The last 2 hooks are called in the VM reconciliation loop. They are independent of `PreVMStart` and `PostVMStart`.
 
-RPCs have deadlines and return explicit errors. The handler retries temporary failures and reports errors on affected VMIs. 
-All RPC calls need to be idempotent, as they might be called multiple times due in the reconciliation process.
+The existing request carries the hook point, JSON-encoded VMI, and `NodeContext`.
+Today, `NodeContext` contains only the node name. This VEP adds the host PID of the local `virt-launcher`, the JSON-encoded `api.DomainSpec`, and KubeVirt configuration.
+The domain spec is omitted when no domain is available, including before VM startup. `GetVirtStackDevices` and `GetNodeLabels` receive no VMI, launcher PID, or domain spec.
 
-### RPC arguments and runtime behavior
+The currently empty `ExecuteNodeHookResponse` is extended with device-list and node-label fields for the initialization hooks. Resource and housekeeping hooks continue to return an empty response on success.
+These additions preserve the existing request fields and RPC signature.
+
+Hooks retain the existing timeouts and `Fail`/`Ignore` failure strategies. Errors are reported at the existing call sites.
+Required runtime hooks use `Fail`; their failures cannot be ignored.
+All hooks need to be idempotent, as they might be called again during reconciliation or handler restart.
+
+### Node initialization
+
+`GetVirtStackDevices` and `GetNodeLabels` run after the plugin informer and KubeVirt configuration have synced, before node-label and permanent-device-plugin initialization.
+They use node-level applicability rather than the existing per-VMI CEL conditions. `Plugin.spec.condition` continues to filter per-VMI hooks only.
+Hook ordering, timeouts, and failure strategies follow the existing Node Hooks mechanism.
+Required runtime initialization must succeed before the stack is marked ready on the node.
+
+### Hook arguments and runtime behavior
 
 #### 1. `GetVirtStackDevices`
 
-**Arguments:** None
+**Arguments:** `NodeContext`, containing the node name and KubeVirt configuration.
 
 **Returns:** A non-empty `devices` list describing the `/dev/` devices required by launchers. Each element of this list contains the absolute host device path under `/dev/`, exposed at the same path in the launcher.
 
@@ -128,14 +151,14 @@ devices:
 
 #### 2. `GetNodeLabels`
 
-**Arguments:** None.
+**Arguments:** `NodeContext`, containing the node name and KubeVirt configuration.
 
 **Returns:** Opaque node-label key/value pairs.
 
 **How it is used:** The Virt-Runtime reads a file generated by it's `launcher` init container to read the virtualizaiton capabilities supported on the node, and converts them to appropriate node labels.
 The virt-handler core simply applies them, tracks ownership, and removes stale labels.
 
-When the `PluggableVirtualizationStacks` FG is Enabled, the default node labels (generated by Libvirt) are not applied.
+For nodes using an alternate stack, the plugin-provided labels replace the default stack's labels. Existing Libvirt labels remain unchanged for the default stack.
 
 #### 3. `AdjustVMIResources`
 
@@ -143,23 +166,24 @@ When the `PluggableVirtualizationStacks` FG is Enabled, the default node labels 
 
   1. VMI snapshot, including its UID, resource requirements, lifecycle
 and migration status, and `Status.ActivePods`
-  2. VirtRuntimeContext, consisting of the following:
+  2. NodeContext, consisting of the following:
       1. the PID of the `virt-launcher` process.
       2. Node name
       3. KubeVirt configuration
+      4. Domain spec, if available
 
 **Returns:** Success or an error.
 
 **How it is used:**
 
-Today, `AdjustVMIResource` is invoked when reconciling VMI with VFIO passthrough.
-This API would be used to perform privileged adjustments to the processes of the virt-launcher pod
+Today, the runtime's `AdjustResources` is invoked before VM startup, after migration-target preparation, when the target domain is detected, and before host-device hotplug.
+The `AdjustVMIResources` hook would be used to perform privileged adjustments to the processes of the virt-launcher pod
 for a VMI that is starting, or one that is about to undergo changes like VFIO passthrough (hotplug).
 
 The `virt-runtime` plugin does the following:
 
 1. Determine whether the VMI needs backend-specific resource adjustments, e.g., memlock limit adjustment.
-2. Find the local launcher socket and obtain its server PID as described below.
+2. Use the local launcher PID passed in `NodeContext`.
 3. Locate the backend's VMM or supporting daemon. The Libvirt implementation
    adjusts `virtqemud` before local QEMU creation and QEMU once it is running.
 4. Apply the required adjustments. Today this sets unlimited memory-lock limits
@@ -169,18 +193,19 @@ Core retains calls before VM startup, after migration-target preparation, when
 the target domain is detected, and before host-device hotplug. The Runtime plugin implementation decides
 the kinds of adjustments it needs to do.
 
-**VMM Process discovery:** The Virt Runtime plugin uses the launcher PID passed to it as part of the `VirtRuntimeContext` struct to inspect its process-tree and locate the VMM process (or any other process that needs adjusting).
+**VMM Process discovery:** The Virt Runtime plugin uses the launcher PID passed to it as part of the `NodeContext` struct to inspect its process-tree and locate the VMM process (or any other process that needs adjusting).
 
-#### 4. `HandleHousekeepingResources`
+#### 4. `HandleHousekeeping`
 
 **Arguments:**
 
   1. VMI snapshot, including its UID, resource requirements, lifecycle
 and migration status, and `Status.ActivePods`
-  2. VirtRuntimeContext, consisting of the following:
+  2. NodeContext, consisting of the following:
       1. the PID of the `virt-launcher` process.
       2. Node name
       3. KubeVirt configuration
+      4. Domain spec, if available
 
 **Returns:** Success or an error.
 
@@ -189,11 +214,9 @@ CPU set, moving non-vCPU threads, setting realtime vCPU scheduling, and applying
 PIT-thread scheduling/affinity where required. Other runtimes implement their
 equivalent behavior without assuming QEMU thread names or cgroup layout.
 
-Today, KubeVirt passes the `api.Domain` data structure to the Runtime interfaces to execute this function.
-The `api.Domain` struct is used to get the current vCPU-pCPU pinning information.
-For plugin virt-runtimes, this won't be available.
-They will need to use an out-of-band RPC to fetch this information from the running VMM process in the virt-launcher.
-The plugin-developer/cluster-admin would need to setup a shared volume between the `virt-runtime` pod and `virt-launcher` pod to store this RPC socket.
+The hook is called immediately after VM synchronization, where the in-tree `HandleHousekeeping` is called today.
+Today, KubeVirt passes `api.Domain` to the runtime implementation to obtain the current vCPU-pCPU pinning information.
+The plugin receives its domain spec through `NodeContext`. Backend-specific information not represented in the domain spec may still require out-of-band communication between the runtime and launcher. How that out-of-band communication is setup by the plugin authors is out of scope of this VEP.
 
 ### Other Tight-Coupling with Libvirt/QEMU in virt-handler
 
@@ -262,42 +285,45 @@ In essence, this PR proposes to move GA connection/supported status to the Comma
    DaemonSet and controller Service/Deployment, and makes its launcher image
    available.
 4. **Register the stack.** Create the `VirtualizationStackPlugin` resource
-   pointing to those components.
+   for the controller and launcher, and a `Plugin` resource declaring the runtime hooks and socket.
 5. **Install KubeVirt core.** Create the KubeVirt CR with
-   `PluggableVirtualizationStack` enabled. The operator installs core and gives handler registration read/watch
+   `PluggableVirtualizationStack` and `Plugins` enabled. The operator installs core and gives handler registration read/watch
    access and the shared socket mount.
-6. **Discover Runtime Plugin and Finish Node Preparation.** If `PluggableVirtualizationStack` is enabled,
-   the handler looks for the declared UNIX socket in the `virt-runtime` directory.
-   On finding the desired socket, it connects to it and calls `GetVirtStackDevices` and `GetNodeLabels`.
-   Based on the response of those RPCs it sets up the permanent device plugins and node labels.
-8. **Create a VMI.** The `virt-controller` uses the launcher-rendering
+6. **Discover Runtime Plugin and Finish Node Preparation.** After the plugin informer has synced,
+   the handler calls `GetVirtStackDevices` and `GetNodeLabels` through the shared Node Hook API.
+   Based on the responses it sets up the permanent device plugins and node labels before marking the stack ready.
+7. **Create a VMI.** The `virt-controller` uses the launcher-rendering
    controller plugin to render a launcher pod with requests for all required device resources.
-9. **Invoke the runtime.** During VMI reconciliation, the handler calls the
-   runtime's resource and housekeeping RPCs. The plugin performs
+8. **Invoke the runtime.** During VMI reconciliation, the handler calls
+   `AdjustVMIResources` and `HandleHousekeeping` through the shared Node Hook API. The plugin performs
    the operations and returns their results.
 
 ## Alternative Designs Considered
 
-1. **Add `api.Domain` struct to the `HandleHousekeeping` plugin RPC call's arguments.**
-Doing so would make it easy to get the most updated state of the running VM process
-, without needing an out-of-band RPC to the VMM in virt-launcher.
-However, it would require the virt-launcher plugin author to write a detailed adapter from their VMM's internal representation to `api.Domain` which is a non-trivial task.
+1. **Define a separate Virt Runtime API.**
+The proposed operations can be exposed as Structured Plugins' hook points. A separate API would duplicate registration, socket handling, and hook execution.
+2. **Fetch all domain information out-of-band.**
+Passing the domain spec in `NodeContext` reuses information already available to `virt-handler`. Only backend-specific information outside that spec needs a separate channel.
 
 ## Implementation Plan
 
 1. Isolate existing resource and housekeeping implementations without changing
    behavior; keep them available for default and legacy VMIs.
-2. Define protobuf requests, responses, discovery negotiation, errors, and
-   retry-safe operation semantics. Implement plugin-owned launcher discovery
-   for resource adjustment and housekeeping. Pass serialized VMI/Domain data
-   without handler object dependencies.
-3. Add operator-bootstrap CRD installation and feature-gated registration
-   watching.
-   Add socket mounts, connection handling, and API negotiation to `virt-handler`.
-4. Route resource and housekeeping calls using each VMI's resolved stack;
-   preserve compatibility with the launcher Command and Notify APIs.
+2. Extend the Structured Plugins API with four Node Hook points: `AdjustVMIResources`,
+   `HandleHousekeeping`, `GetVirtStackDevices`, and `GetNodeLabels`.
+   Add launcher PID, domain spec, and KubeVirt configuration to `NodeContext`,
+   and device-list and node-label fields to `ExecuteNodeHookResponse`.
+   Update the hook client, manager, API validation, and generated schemas.
+3. Reuse the `Plugin` informer and socket handling. Add node-level hook selection
+   without a VMI and invoke initialization hooks after informer sync, before
+   node-label and permanent-device-plugin initialization. Keep stack registration
+   feature-gated and add the required socket mounts.
+4. Route resource and housekeeping calls through the shared hook manager for
+   alternate-stack VMIs, preserving their existing call locations and error handling.
+   Pass the local launcher PID and available domain spec. Keep the default
+   implementation and launcher Command and Notify APIs unchanged.
 5. Add opaque-label ownership, device-list discovery and registration, and
-   virtualization-stack readiness after the handshake, label application, and
+   virtualization-stack readiness after initialization hooks, label application, and
    startup of all required device plugins. Apply launcher device ownership to
    every reported device and preserve shared-device logical allocation.
    Coordinate launcher requests for all required device resources, per-VMI node
@@ -331,7 +357,8 @@ Follow-up details:
 
 ## Open Questions
 
-1. Should the Virt-Runtime Plugin expose supported capabilities/functions through which the virt-handler core can determine if the plugin is supported ?
+1. Should `GetVirtStackDevices` and `GetNodeLabels` be gated by a node-specific condition? Like how the other node-hooks (called during VM reconciliation) are gated on VMI-specific conditions. If so, what fields would constitute that condition predicate?
 2. All plugins for virtualization stack, i.e., Virt Controller's plugin, Virt Runtime plugin and Virt Launcher are implemented by the same Plugin authors. They are responsible for maintaining any shared volume between the Virt Runtime pod and the Virt Launcher, which might be needed for any out-of-band management of the running VM process for specific virtualization stacks.
-3. Are the proposed hook points - `AdjustVMIResources` and `HandleHousekeepingResources` adequate for any alternate virtualization stack?
-   Answer: We believe so. Based on our research into Cloud Hypervisor, OpenVMM, and the existing QEMU/Libvirt stack, including KVM- and MSHV-backed configurations where supported, the two proposed RPCs— AdjustVMIResources and HandleHousekeepingResources —cover the privileged operations on virtualization-stack components identified for existing KubeVirt VMI features. The runtime plugin can apply these operations to whichever VMM processes, supporting daemons, workers, or threads its stack uses. The launcher retains ownership of its internal state and component lifecycle, coordinating with its runtime plugin when necessary. We have not identified a requirement for an additional privileged component-lifecycle hook in the stacks examined.
+3. Are the proposed hook points - `AdjustVMIResources` and `HandleHousekeeping` adequate for any alternate virtualization stack?
+   Answer: We believe so. Based on our research into Cloud Hypervisor, OpenVMM, and the existing QEMU/Libvirt stack, including KVM- and MSHV-backed configurations where supported, the two proposed hooks cover the privileged operations on virtualization-stack components identified for existing KubeVirt VMI features. The runtime plugin can apply these operations to whichever VMM processes, supporting daemons, workers, or threads its stack uses. The launcher retains ownership of its internal state and component lifecycle, coordinating with its runtime plugin when necessary. We have not identified a requirement for an additional privileged component-lifecycle hook in the stacks examined.
+4. How should device lists and node labels from multiple matching initialization hooks be combined? How should conflicting labels be handled?
