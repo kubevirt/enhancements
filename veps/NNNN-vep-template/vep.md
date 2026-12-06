@@ -2,7 +2,7 @@
 title: Your short, descriptive title
 vep-number: NNNN          # equals the tracking issue number; set on issue creation
 creation-date: "YYYY-MM-DD"   # date the VEP document was first drafted
-status: implementable     # implementable | implemented |
+status: provisional       # provisional | implementable | implemented |
                           # deferred | rejected | withdrawn | replaced
 
 authors:
