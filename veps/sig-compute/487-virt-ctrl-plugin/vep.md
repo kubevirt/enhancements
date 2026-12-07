@@ -188,7 +188,7 @@ type StackRenderer interface {
 }
 ```
 
-The RPC adapter handles serialization, version negotiation, and deadlines.
+The RPC adapter handles serialization and deadlines.
 The plugin owns its Deployment and Service. Rendering is side-effect-free;
 errors prevent Pod creation for the affected VMI.
 
@@ -240,7 +240,7 @@ type StackRenderResult struct {
     Volumes         []corev1.Volume    // Stack volumes.
     NodeSelector    map[string]string  // Stack-required selectors.
     Overhead        resource.Quantity  // Stack overhead, ratio already applied.
-    Device          string             // Hypervisor device; empty when none is needed.
+    Devices         []string           // Stack devices to request; empty when none are needed.
 }
 ```
 
@@ -316,22 +316,17 @@ backoff. A failed plugin invocation never falls back to another stack.
 
 ## API Versioning
 
-Three versions evolve independently:
-
-1. the `VirtualizationStackPlugin` CRD version;
-2. the launcher-render contract version;
-3. the RPC protocol version implementing that contract.
-
-The selected contract version determines:
+The `VirtualizationStackPlugin` CRD and stack-rendering API are versioned
+separately. The configured rendering API version determines:
 
 - input field semantics;
 - `StackRenderResult` fields and assembly rules;
 - supported modes;
 - final validation rules.
 
-The plugin advertises supported versions through `GetPluginInfo`. Core selects
-a mutually supported contract version before rendering and reports an error
-when none exists.
+Core calls the configured rendering API directly. There is no version
+negotiation or `GetPluginInfo` handshake. Unsupported configured API versions
+are rejected explicitly.
 
 Changes that only add optional input or response fields may be compatible.
 Changes to required fields or interpretation of existing fields require a new
@@ -355,17 +350,12 @@ the new plugin generation is observed. Operators are responsible for ensuring
 that plugin updates remain compatible with the corresponding runtime and
 launcher images.
 
-During a KubeVirt upgrade:
-
-- an existing compatible contract version remains usable through the supported
-  version-skew window;
-- a new controller must negotiate an older RPC version or reject it explicitly;
-- incompatible registrations become not ready rather than being interpreted
-  using new semantics.
+During a KubeVirt upgrade, the cluster administrator is responsible for
+upgrading the plugin as needed and verifying that it supports the target
+KubeVirt version.
 
 Rollback cannot preserve VMIs created with a renderer or stack unknown to the
-rolled-back KubeVirt version. Before beta, the project must define and test the
-supported rollback window.
+rolled-back KubeVirt version.
 
 ## Design Alternatives
 
@@ -408,7 +398,7 @@ The independently managed Service model keeps that lifecycle separate.
   source-Pod selectors for local and decentralized migration without requiring
   Libvirt CPU labels for custom stacks.
 - Verify oversized, malformed, incomplete, and conflicting results are rejected.
-- Verify RPC negotiation, deadlines, cancellation, status mapping, and
+- Verify configured API-version validation, deadlines, cancellation, status mapping, and
   malformed responses.
 - Verify offline rendering remains in-tree and makes no RPC calls.
 
@@ -471,13 +461,13 @@ against the versioned stack-rendering contract.
 
 ### Beta
 
-- [ ] Implement stack-rendering RPC discovery, version negotiation, mTLS, deadlines,
+- [ ] Implement stack-rendering RPC discovery, mTLS, deadlines,
   cancellation, and error mapping.
 - [ ] Run contract tests against RPC renderers.
 - [ ] At least two non-default RPC stack implementations have exercised the
   contract.
 - [ ] The renderer API has documented compatibility and deprecation policies.
-- [ ] Upgrade, version skew, and rollback behavior are covered by CI.
+- [ ] Upgrade and rollback behavior are covered by CI.
 - [ ] RPC load, failover, and backoff behavior is validated at supported
   control-plane scale.
 - [ ] The conformance suite is published for out-of-tree plugin authors.
@@ -505,8 +495,7 @@ against the versioned stack-rendering contract.
 
 - Which resolved inputs are needed for emulation and stack-affecting feature
   configuration?
-- How should the result express stack-specific affinity, probe translation,
-  and devices beyond the hypervisor device?
+- How should the result express stack-specific affinity and probe translation?
 - Which volume names and runtime paths form the shared contract between stack
   rendering and core storage and supporting containers?
 - Which protobuf representation will preserve Kubernetes unknown fields while
