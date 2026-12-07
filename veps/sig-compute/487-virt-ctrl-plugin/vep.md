@@ -143,9 +143,13 @@ stack-level rendering.
 
 ### Rendering Pipeline
 
-`TemplateService` keeps its 3 entry points: `RenderLaunchManifest`,
-`RenderLaunchManifestNoVm`, and `RenderMigrationManifest`. Each calls
-`renderStack`, then `assembleFinalPod`. The controller creates the returned Pod.
+`TemplateService` will expose the same 3 entry points as today:
+
+  1. `RenderLaunchManifest`,
+  2. `RenderLaunchManifestNoVm`, and
+  3. `RenderMigrationManifest`.
+  
+Each entrypoint function internally calls the 2 proposed rendering stages `renderStack` and `assembleFinalPod` one after the other, and returns the final pod back to the calling controller. The controller creates the returned Pod.
 
 `renderStack` invokes the selected stack renderer. A configured plugin runs as
 an RPC service and returns `StackRenderResult`. When no plugin is configured,
