@@ -1,11 +1,12 @@
 # See https://go.k8s.io/owners and ../../README.md#reviewer-and-approver-roles.
-# Route reviews to this SIG rather than the root process reviewer pool.
+# Route reviews to shared VEP and SIG reviewers rather than inheriting root owners.
 options:
   no_parent_owners: true
 # Keep the existing repository approvers despite excluding parent owners.
 approvers:
   - enhancements-approvers
 reviewers:
+  - enhancements-vep-reviewers
   - sig-compute-reviewers
 labels:
   - sig/compute

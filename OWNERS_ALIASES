@@ -17,6 +17,15 @@ aliases:
     - enp0s3
     - Barakmor1
 
+  # Review VEPs across SIG paths for process consistency, completeness, testing
+  # and graduation criteria; complement the SIG-specific domain reviewers.
+  # Seeded from root reviewers after the individual removal in #570.
+  enhancements-vep-reviewers:
+    - 0xFelix
+    - EdDev
+    - enp0s3
+    - Barakmor1
+
   # Review proposals and updates in the owning SIG's path, identify domain
   # concerns and help the SIG find dedicated reviewers for each accepted VEP.
   # Membership is a candidate pool, not a commitment to every VEP in that path.

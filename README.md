@@ -83,9 +83,15 @@ paths so that Prow can select review candidates:
 | Path | Reviewer group | Review responsibility |
 | --- | --- | --- |
 | Repository root and paths without their own OWNERS | `enhancements-process-reviewers` | Review process, templates and shared documentation; help route VEPs without a SIG OWNERS file to the owning SIG. |
-| `veps/sig-compute/` | `sig-compute-reviewers` | Review Compute design, scope, testing and graduation requirements. |
-| `veps/sig-network/` | `sig-network-reviewers` | Review Network design, scope, testing and graduation requirements. |
-| `veps/sig-storage/` | `sig-storage-reviewers` | Review Storage design, scope, testing and graduation requirements. |
+| `veps/sig-compute/` | `enhancements-vep-reviewers`, `sig-compute-reviewers` | Review Compute design, scope, testing and graduation requirements. |
+| `veps/sig-network/` | `enhancements-vep-reviewers`, `sig-network-reviewers` | Review Network design, scope, testing and graduation requirements. |
+| `veps/sig-storage/` | `enhancements-vep-reviewers`, `sig-storage-reviewers` | Review Storage design, scope, testing and graduation requirements. |
+
+The shared `enhancements-vep-reviewers` group reviews proposals across the three SIG
+paths for process consistency, completeness, testing and graduation criteria, alongside
+the SIG groups' domain reviews. It starts with the root reviewers remaining after #570.
+The process and shared VEP groups have separate memberships so their responsibilities
+can evolve independently.
 
 These groups are pools of review candidates. Membership or an automatic review request
 does not establish a commitment to oversee every proposal in a path. As described in
@@ -108,14 +114,15 @@ Approvers may also receive automatic review requests; this configuration does no
 Prow assignment.
 
 The SIG OWNERS files set `no_parent_owners: true` to exclude the root process reviewer
-pool, and explicitly reuse `enhancements-approvers` to preserve approval authority.
+pool, explicitly include `enhancements-vep-reviewers` alongside the SIG reviewer group,
+and reuse `enhancements-approvers` to preserve approval authority.
 Other paths continue to inherit the root owners. When adding another SIG OWNERS file,
 use the same pattern, add a documented reviewer alias and update the table above.
 
 Aliases are local to this repository. The initial SIG reviewer lists are seeded from
 [kubevirt/kubevirt's OWNERS_ALIASES](https://github.com/kubevirt/kubevirt/blob/main/OWNERS_ALIASES);
 Prow does not import them from another repository. SIGs should confirm members' availability
-for VEP reviews and maintain these lists through PRs here. Root owners maintain the process
+for VEP reviews and maintain these lists through PRs here. Root owners maintain the process reviewer, shared VEP
 reviewer and repository approver groups. Changes to membership or responsibilities should
 update the alias comments and this documentation together.
 
