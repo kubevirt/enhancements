@@ -6,6 +6,7 @@
 
 - This VEP targets alpha for version: v1.9
 - This VEP targets beta for version: v1.10
+- This VEP targets GA for version: v1.11
 
 ### Release Signoff Checklist
 
@@ -14,6 +15,7 @@ Items marked with (R) are required *prior to targeting to a milestone / release*
 - [x] (R) Enhancement issue created, which links to VEP dir in [kubevirt/enhancements] (not the initial VEP PR)
 - [x] (R) Alpha target version is explicitly mentioned and approved
 - [x] (R) Beta target version is explicitly mentioned and approved
+- [x] (R) GA target version is explicitly mentioned and approved
 
 ## Overview
 
@@ -207,6 +209,7 @@ Stage-specific testing scope is documented in the [Graduation Requirements](#gra
 
 - 2026-01-20: Initial design/VEP proposal for DRA-backed network device support
 - 2026-07-12: Updated for Beta scope - network binding plugins and live migration; SR-IOV removed from scope due to competing industry approaches for integrating SR-IOV with DRA
+- 2026-12-08: Targeting GA for v1.11
 
 ## Graduation Requirements
 
@@ -226,7 +229,14 @@ Stage-specific testing scope is documented in the [Graduation Requirements](#gra
 
 ### GA
 
+- The core DRA building blocks this VEP reuses from
+  [VEP #10](../../sig-compute/10-dra-devices/vep.md) have graduated to GA (with this VEP or beforehand):
+  the `vmi.spec.resourceClaims[]` field and the global DRA admitter that validates it
+- GA testing scope covers both `resourceClaimTemplate`-backed and direct `ResourceClaim`-backed
+  (`resourceClaimName`) claims; live migration remains scoped to `resourceClaimTemplate`-backed
+  claims (as in Beta)
 - Backward-compatible upgrade path from Beta
+- KubeVirt user-guide documentation updated for GA
 - All Beta open issues resolved or explicitly deferred by design
 
 > **Note:** SR-IOV is not supported as a DRA network device type. Support may be revisited once industry approaches for integrating SR-IOV with DRA converge.
