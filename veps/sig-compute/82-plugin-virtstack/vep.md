@@ -264,11 +264,11 @@ The `virt-launcher` plugin will run the Command API server listening on a UNIX s
 
 ### Pluggable Admission Webhooks
 
-Admission webhooks are fully pluggable per CRD. A cluster administrator supplies the mutating and validating admission webhooks or Kubernetes admission policies required by the custom virtualization stack for specific CRDs.
+Admission webhooks are pluggable for the resources listed below. A cluster administrator supplies the mutating and validating admission webhooks or Kubernetes admission policies required by the custom virtualization stack for those resources.
 
 #### Admission Ownership
 
-With `PluggableVirtualizationStack` disabled, KubeVirt installs its existing admission webhooks unchanged. With the feature gate enabled, `virt-operator` omits the installation of admission webhooks for the following CRDs/subresources, because the implementation of those webhooks assumes Libvirt/QEMU as the underlying virtualization components.
+`virt-operator` determines which admission webhook entries to install from the `PluggableVirtualizationStack` feature gate in the `KubeVirt` CR. With the gate disabled, existing admission installation behavior remains unchanged. With the gate enabled, `virt-operator` omits the admission webhook entries for the following resources/subresources, because their implementation assumes Libvirt/QEMU as the underlying virtualization components.
 
 1. VirtualMachineInstance
 2. VirtualMachine
@@ -276,10 +276,13 @@ With `PluggableVirtualizationStack` disabled, KubeVirt installs its existing adm
 4. VirtualMachineInstanceReplicaSet
 5. VirtualMachinePool
 6. VirtualMachineInstancePreset
+7. VirtualMachineSnapshot
+8. VirtualMachineRestore
+9. Launcher Pod mutation (`virt-launcher-pod-mutator.kubevirt.io` on Pod CREATE), even if `ContainerPathVolumes` is enabled.
 
-CRDs whose webhook logic is agnostic of virtualization stack would continue to be installed by `virt-operator`.
+Other admission webhook entries, including Structured Plugin admission, retain their existing installation behavior. This exclusion list defines the initial scope and may be revised as additional webhook dependencies are evaluated. Omitting admission entries does not omit the corresponding CRDs.
 
-When `PluggableVirtualizationStack` FG is enabled, the cluster admin deploys and manages replacement admission resources for the above CRDs/subresources through the standard Kubernetes APIs - using either Admission Webhooks or Policies.
+When `PluggableVirtualizationStack` FG is enabled, the cluster admin deploys and manages replacement admission resources for the above resources/subresources through the standard Kubernetes APIs - using either Admission Webhooks or Policies.
 
 #### Installation and Administrative Responsibility
 
