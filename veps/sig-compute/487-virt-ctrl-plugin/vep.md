@@ -1,4 +1,4 @@
-# VEP 82 Supplement: Pluggable virt-launcher Pod Rendering in virt-controller
+# VEP 487: Pluggable virt-launcher Pod Rendering in virt-controller
 
 ## VEP Status Metadata
 
@@ -20,7 +20,7 @@ Items marked with (R) are required *prior to targeting to a milestone / release*
 ## Overview
 
 This document is a focused companion to
-[VEP 82: Plugin-based generalization of KubeVirt's virtualization stack](./vep.md).
+[VEP 82: Plugin-based generalization of KubeVirt's virtualization stack](https://github.com/kubevirt/enhancements/issues/82).
 It defines how `virt-controller` makes rendering of `virt-launcher` Pods
 pluggable while retaining ownership of Kubernetes orchestration and final Pod
 assembly.
