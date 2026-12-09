@@ -53,16 +53,25 @@ Istio's TCP proxy policies do not cover UDP. Operators who allow this feature sh
 
 ## API Examples
 
-In the KubeVirt CR, add `IstioMasqueradeUDPForwarding` to `spec.configuration.developerConfiguration.featureGates`. A VMI can then use its existing interface API:
+In the KubeVirt CR, add `IstioMasqueradeUDPForwarding` to `spec.configuration.developerConfiguration.featureGates`. The VMI must request Istio injection. The following excerpt shows the annotation and the interface fields. Verify that the launcher pod contains an `istio-proxy` container before testing UDP with either gate setting.
 
 ```yaml
-interfaces:
-  - name: default
-    masquerade: {}
-    ports:
-      - name: dns-udp
-        port: 53
-        protocol: UDP
+metadata:
+  annotations:
+    sidecar.istio.io/inject: "true"
+spec:
+  domain:
+    devices:
+      interfaces:
+        - name: default
+          masquerade: {}
+          ports:
+            - name: dns-udp
+              port: 53
+              protocol: UDP
+  networks:
+    - name: default
+      pod: {}
 ```
 
 ## Alternatives
@@ -71,7 +80,7 @@ Enabling the behavior for every cluster would change reachability during upgrade
 
 ## Does it belong to core KubeVirt?
 
-The built-in masquerade binding creates the launcher namespace and programs the forwarding rules. An external controller would need to coordinate with that same per-pod setup and teardown.
+The built-in masquerade binding programs the forwarding rules in the existing launcher pod network namespace. An external controller would need to coordinate with that same per-pod setup and teardown.
 
 ## Scalability
 
