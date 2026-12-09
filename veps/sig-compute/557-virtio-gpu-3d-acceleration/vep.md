@@ -54,7 +54,7 @@ performance. This VEP proposes the part that belongs in KubeVirt so that nobody 
 - Keep `virtctl vnc` and the VNC console working when acceleration is on.
 - Report the VM as not live-migratable, with a clear reason, while live migration of accelerated virtio-gpu is not
   supported (a follow-up VEP).
-- Validate the request in the webhook.
+- Validate the request at admission (CEL where expressible, webhook otherwise).
 
 ## Non Goals
 
@@ -76,8 +76,8 @@ performance. This VEP proposes the part that belongs in KubeVirt so that nobody 
 
 ## User Stories
 
-- As a VM owner, I add `acceleration: {accel3d: true, vulkan: true}` to my VM's video device and get Vulkan and OpenGL
-  in a Linux guest with Mesa Venus/Zink, without a dedicated GPU.
+- As a VM owner, I add `acceleration: {vulkan: true}` to my VM's video device, request the GPU device plugin resource
+  in `resources.limits`, and get Vulkan and OpenGL in a Linux guest with Mesa Venus/Zink, without a dedicated GPU.
 - As a VM owner, I keep using `virtctl vnc` to see the accelerated desktop.
 - As a cluster admin, I run several such VMs on one physical GPU. The number is decided by the device plugin's
   resource count, and KubeVirt needs no vendor-specific configuration.
@@ -86,7 +86,8 @@ performance. This VEP proposes the part that belongs in KubeVirt so that nobody 
 
 ## Repos
 
-- `kubevirt/kubevirt`: API, webhook, virt-launcher domain conversion, migratability condition, functional tests.
+- `kubevirt/kubevirt`: API, admission validation, virt-launcher domain conversion, migratability condition
+  (virt-handler), functional tests.
 - `kubevirt/user-guide`: user documentation, host requirements and an example render-node device plugin.
 
 ## Design
@@ -97,37 +98,57 @@ A new optional struct under `spec.domain.devices.video`, behind a new feature ga
 `VideoAcceleration`), which requires `VideoConfig`:
 
 ```go
+// +kubebuilder:validation:XValidation:rule="!has(self.acceleration) || (has(self.type) && self.type == 'virtio')",message="acceleration requires video type virtio"
 type VideoDevice struct {
-    Type         string             `json:"type,omitempty"`         // from VEP #35
+    // +optional
+    Type string `json:"type,omitempty"` // from VEP #35
+    // Acceleration requests 3D rendering on a host GPU for this video device.
+    // When set, the guest gets hardware-accelerated OpenGL.
+    // The VM must request a device plugin resource that provides the host GPU.
+    // +optional
     Acceleration *VideoAcceleration `json:"acceleration,omitempty"` // new
 }
 
 type VideoAcceleration struct {
-    // Accel3D enables virgl (OpenGL) 3D acceleration.
-    Accel3D bool `json:"accel3d"`
-    // Vulkan enables Venus. Requires Accel3D.
-    Vulkan bool `json:"vulkan,omitempty"`
-    // HostMemory is the size of the host-visible memory window for blob resources.
-    // Required by Venus; a default applies when Vulkan is true.
-    HostMemory *resource.Quantity `json:"hostMemory,omitempty"`
-    // RenderNodeResource is the device plugin resource that provides the DRM render node.
-    // The VM must also request it in its resources.
-    RenderNodeResource string `json:"renderNodeResource"`
+    // Vulkan additionally enables hardware-accelerated Vulkan in the guest.
+    // +optional
+    Vulkan *bool `json:"vulkan,omitempty"`
 }
 ```
 
-Webhook rules: `acceleration` requires `type: virtio`; `vulkan` requires `accel3d`; the architecture must be
-supported (amd64 first); `renderNodeResource` must be requested by the VM.
+The presence of the `acceleration` block is the request for accelerated 3D; there is no separate on/off field.
+
+Validation:
+- CEL on `VideoDevice`: `acceleration` requires `type: virtio`.
+- Webhook: the feature gate must be enabled and the architecture must be supported (amd64 first).
+
+The host GPU is requested like any other extended resource, in `resources.limits`. There is no field for it under
+`video`: virt-launcher finds the render node that the device plugin mounted (see Domain conversion).
+
+### API design guidelines
+
+The fields were checked against the
+[API design guidelines](https://github.com/kubevirt/kubevirt/blob/main/docs/api/design_guidelines.md):
+- The fields state guest-visible intent (accelerated 3D, Vulkan). No field, condition or validation rule names a
+  QEMU, libvirt or virglrenderer concept, and no backend exception is claimed.
+- `vulkan` is a vendor-neutral graphics API name that the guest sees.
+- The dependency on `type: virtio` is inherited from the `video.type` field of VEP #35: API remoting is a property of
+  the paravirtualized display device and has no equivalent on the emulated `vga` or `bochs` devices.
+- All engine-specific detail (device properties, XML, sandbox) is confined to the virt-launcher conversion below.
+- Cross-field rules use CEL; no new status field or condition type is added.
 
 ### Domain conversion (virt-launcher)
 
-1. **Video device.** `<video><model type='virtio' blob='on'><acceleration accel3d='yes'/></model></video>`, which makes
-   libvirt pick `virtio-gpu-gl` / `virtio-vga-gl`.
+1. **Video device.** When `acceleration` is set:
+   `<video><model type='virtio' blob='on'><acceleration accel3d='yes'/></model></video>`, which makes libvirt pick
+   `virtio-gpu-gl` / `virtio-vga-gl` (OpenGL through virgl). `vulkan: true` additionally enables Venus.
 2. **What libvirt cannot express today.** libvirt has `accel3d` (since 1.3.0) and `blob` (since 9.2.0) for QEMU, but no
    attribute for Venus (`venus=on`) or for the host-visible memory window (`hostmem=`), and `<acceleration
    rendernode=…>` only applies to the vhost-user driver. Alpha passes `venus` and `hostmem` as QEMU device properties
    through libvirt's `<qemu:override>` mechanism, which only touches properties of the device libvirt already
-   generates. In parallel we propose the attributes to libvirt; beta requires them there.
+   generates. In parallel we propose the attributes to libvirt; beta requires them there. The host-visible memory
+   window is not an API field in alpha: virt-launcher applies a fixed default of 4 GiB when `vulkan` is true (the
+   value we run in production).
 3. **Render node.** `<graphics type='egl-headless'><gl rendernode='/dev/dri/renderDN'/></graphics>` next to the existing
    VNC graphics, so QEMU renders on the allocated GPU and the VNC console shows the GL scanout.
 4. **Render node discovery.** The device plugin mounts exactly one render node into the `compute` container.
@@ -144,9 +165,9 @@ supported (amd64 first); `renderNodeResource` must be requested by the VM.
 
 ### Migratability
 
-virt-controller sets the `LiveMigratable` condition to `False` with reason `VideoAccelerationNotMigratable` when
-`acceleration.accel3d` is true. Evictions follow the VM's existing `evictionStrategy`. A follow-up VEP replaces this
-rule once QEMU and virglrenderer can migrate the accelerated device.
+virt-handler, in its existing live-migration condition calculation, sets the `LiveMigratable` condition to `False`
+with reason `VideoAccelerationNotLiveMigratable` when `video.acceleration` is set. Evictions follow the VM's existing
+`evictionStrategy`. A follow-up VEP replaces this rule once QEMU and virglrenderer can migrate the accelerated device.
 
 ### Host requirements (documented, not enforced)
 
@@ -171,14 +192,11 @@ spec:
         devices:
           video:
             type: virtio
-            acceleration:
-              accel3d: true
-              vulkan: true
-              hostMemory: 4Gi
-              renderNodeResource: example.com/render-slot
+            acceleration:        # presence = accelerated 3D (OpenGL)
+              vulkan: true       # optional: also expose Vulkan to the guest
         resources:
           limits:
-            example.com/render-slot: "1"
+            example.com/render-slot: "1"   # device plugin resource that provides the host GPU
         memory:
           guest: 8Gi
 ```
@@ -199,12 +217,17 @@ Example device plugin behaviour, documented in the user guide:
 3. **Expose raw QEMU arguments.** Too broad and not supportable.
 4. **A separate `gpu3d` device instead of extending `video`.** The accelerated device is the VM's display adapter, so it
    belongs in `video`, next to VEP #35.
+5. **A field under `video` that names the GPU resource.** It would allow an admission-time check that the resource was
+   requested, but the user would declare the same resource twice. A `deviceName` field as in `gpus[]`, with the
+   controller injecting the request, fixes one unit per VM and does not fit plugins that give several slots to one VM.
+6. **Dynamic Resource Allocation (DRA) for the render node.** A natural follow-up; the API in this VEP does not depend
+   on how the device reaches the pod.
 
 ## Does it belong to core KubeVirt?
 
 The API field, the validation, the domain conversion and the migratability rule belong in core, because they generate
 the libvirt domain. The render-node device plugin, the host GPU driver and any VRAM accounting stay outside core:
-KubeVirt only consumes a resource name.
+KubeVirt only uses the render node that the plugin mounts into the pod.
 
 ## Scalability
 
@@ -217,12 +240,18 @@ KubeVirt only consumes a resource name.
 ## Update/Rollback Compatibility
 
 - The field is new, optional and behind a feature gate. Existing VMs are unaffected.
-- On rollback, VMs that use the field fail validation and do not start; running VMIs keep their domain until restart.
+- Feature gate disabled later: admission rejects new or updated VMs that set the field; running VMIs keep their domain
+  until restart.
+- Downgrade to a release without the field: the field is dropped from the object and the VM starts without
+  acceleration (to be confirmed by a test).
+- Upgrade skew: the feature gate stays off until the rollout completes, so no component sees a field it does not know.
+- The field carries no hardware identity, so it needs no persistence strategy. A change on a running VM follows the
+  existing behaviour for fields without live update (it applies at the next restart).
 - No change to stored objects other than the new optional field.
 
 ## Functional Testing Approach
 
-- **Unit:** the converter produces the expected video and graphics XML for each combination; the webhook rejects
+- **Unit:** the converter produces the expected video and graphics XML for each combination; admission rejects
   invalid combinations.
 - **Functional without a GPU:** if the CI lanes can run Venus on a software Vulkan driver (Mesa lavapipe) with a
   virtual render node (vgem), boot a Linux guest with Mesa Venus, run `vulkaninfo` and a short `vkcube` render, and
@@ -241,7 +270,7 @@ KubeVirt only consumes a resource name.
 ### Alpha
 
 - [ ] Feature gate guards all code changes
-- [ ] API, webhook validation and domain conversion
+- [ ] API, admission validation (CEL and webhook) and domain conversion
 - [ ] `LiveMigratable=False` with its reason for accelerated VMs
 - [ ] Unit tests
 - [ ] Functional test of a Linux guest with Venus on at least one lane (software or GPU)
@@ -295,3 +324,6 @@ The order we propose:
 3. Is a seccomp profile that allows the render server spawn acceptable?
 4. Render node discovery: a path scan inside the container, or an environment variable from the device plugin?
 5. Can CI run Venus on lavapipe with a virtual render node?
+6. Which condition and reason should report node-side start failures (no render node, more than one, a QEMU without
+   virglrenderer)?
+7. Should `acceleration` also be accepted with a `virtio-vga` video type, if VEP #35 exposes it as a separate value?
