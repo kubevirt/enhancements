@@ -5,7 +5,7 @@
 ### Target releases
 
 - This VEP targets alpha for version: v1.10
-- This VEP targets beta for version:
+- This VEP targets beta for version: v1.11
 - This VEP targets GA for version:
 
 ### Release Signoff Checklist
@@ -14,7 +14,7 @@ Items marked with (R) are required *prior to targeting to a milestone / release*
 
 - [x] (R) Enhancement issue created, which links to VEP dir in [kubevirt/enhancements]: https://github.com/kubevirt/enhancements/issues/321
 - [x] (R) Alpha target version is explicitly mentioned and approved
-- [ ] (R) Beta target version is explicitly mentioned and approved
+- [x] (R) Beta target version is explicitly mentioned and approved
 - [ ] (R) GA target version is explicitly mentioned and approved
 
 
@@ -204,6 +204,9 @@ action for every snapshotable disk. QEMU executes them all atomically in
 sub-millisecond time. Non-snapshotable disks (cloud-init, ephemeral) are
 marked with `snapshot='no'` in the XML.
 
+External mode needs a connected guest agent. Without one, the snapshot falls
+back to the Direct flow and is crash-consistent (`NoGuestAgent`).
+
 After this call:
 - The original disk images (disk.img / block devices) are **read-only** - the
   snapshot point
@@ -231,6 +234,8 @@ prevent the scratch PVC from filling up:
   in the background. If usage crosses a certain threshold (for example 70%),
   it triggers block-commit to merge all overlays back to base. The snapshot
   controller always marks the VMSnapshot as Failed in this case.
+  A snapshot counts as taken only after virt-launcher confirms that the
+  overlays were still in place.
 
   If QEMU hits ENOSPC before the monitor reacts, the VM pauses with an I/O
   error. The block-commit still succeeds since it reads from overlay and
@@ -373,6 +378,29 @@ When the VM or the VMSnapshot goes away while the condition is `True`:
 
 A VMSnapshot fails when its VM stops or is deleted before all VolumeSnapshots
 have `CreationTime` set.
+
+### Persistent VM state (TPM and EFI)
+
+The VM state PVC holds the TPM and EFI NVRAM state and is part of the
+snapshot. In External mode the guest is unfrozen right after the QEMU
+transaction, before the VolumeSnapshots are taken. The disks stay still
+because of their overlays, but the state PVC is not a disk and has no
+overlay. It can still change while it is snapshotted, so its snapshot can be
+from a later moment than the disks.
+
+To capture it at the freeze point as well:
+
+1. In Phase 1, together with the QEMU transaction, virt-launcher copies the
+   state to a per-snapshot directory on the same volume.
+2. The VolumeSnapshot of the state PVC is taken in Phase 2 like any other,
+   and contains that copy.
+3. Once all VolumeSnapshots have `CreationTime` set, the copy is removed
+   from the live volume.
+4. A VM restored from the snapshot starts from the copy, which virt-launcher
+   moves into place before the domain starts. A copy is never used on the
+   volume it was taken on.
+
+The mechanism may change during implementation.
 
 ### Crash recovery
 
@@ -591,10 +619,10 @@ multi-disk snapshot creation.
 
 ## Update/Rollback Compatibility
 
-The feature is additive and behind a feature gate. On upgrade, the existing
-VMSnapshot flow continues to work unchanged until the feature gate is enabled.
-On rollback, disabling the feature gate reverts VMSnapshot to the current
-sequential CSI path. No data migration is needed. Completed snapshots are
+The feature is additive. `snapshotMode` defaults to `Direct`, so the existing
+VMSnapshot flow is unchanged with the `ExternalVMSnapshot` feature gate on or
+off. With the gate off, an External VMSnapshot is rejected at admission. No
+data migration is needed. Completed snapshots are
 restorable by any version, since the VolumeSnapshot CRs produced are
 standard Kubernetes objects with no format changes. If an external snapshot
 is in progress, it should be allowed to finish before rollback. A VM with
@@ -612,6 +640,8 @@ uncommitted overlays has to be recovered first (see
 - Edge case coverage: pod kill during overlay window and during commit,
   concurrent snapshot requests, migration and backup blocked during
   overlay window
+- A guest without a guest agent
+- TPM and EFI state of the freeze point after a restore
 
 
 ## Implementation History
@@ -646,13 +676,36 @@ uncommitted overlays has to be recovered first (see
 
 ### Beta
 
-Enable by default after the feature has been validated across one or two
-releases. Revisit API naming (`snapshotMode` values, VMI condition name)
-based on alpha feedback.
+- [ ] Persistent TPM and EFI state is captured at the freeze point
+- [ ] Virt-launcher confirms that the overlays were in place before the
+      snapshot counts as taken
+- [ ] A guest without a guest agent gets a crash-consistent snapshot, as in
+      the Direct flow
+- [ ] User guide documentation
+      ([kubevirt/user-guide#1046](https://github.com/kubevirt/user-guide/pull/1046))
+
+Revisited after Alpha, unchanged:
+
+- API naming: `snapshotMode` with `Direct` and `External`, and the
+  `OverlaySnapshotActive` condition
+- One scratch PVC for all overlays, revisited for GA with user feedback
+  (see [Scalability](#scalability))
+- The `snapshot.kubevirt.io/overlays-committed` annotation as the last step
+  of a manual recovery
+- On Windows, VSS signals that the backup is complete on thaw, before the
+  CSI snapshots are taken (see Phase 1)
+
+#### On-By-Default Readiness
+
+- [ ] With the feature gate on, the Direct flow is unchanged: `snapshotMode`
+      defaults to `Direct`, and the existing snapshot and restore tests pass
+- [ ] The External functional tests run in a gating lane, none quarantined
+- [ ] Freeze window and commit duration measured for multi-disk VMs, and
+      recorded in this VEP
 
 ### GA
 
-Remove feature gate once stable in production with no regressions in
-existing snapshot/restore functionality.
+- [ ] Remove feature gate once stable in production with no regressions in
+      existing snapshot/restore functionality
 
 
