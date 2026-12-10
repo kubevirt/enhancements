@@ -44,21 +44,25 @@ CPU DRA addresses this by advertising CPU topology through `ResourceSlice`, allo
 Key advantages:
 
 - **Standard Kubernetes APIs:** Allocation uses `ResourceClaim`, `ResourceClaimTemplate`, and `DeviceClass` instead of kubelet-policy-specific side channels.
-- **No new VMI API:** Exclusive CPUs are still requested with `cpu.cores` and `dedicatedCpuPlacement`. Users do not author CPU `ResourceClaim` objects.
+- **Same exclusive CPU request:** VMs keep using `cpu.cores` and `dedicatedCpuPlacement`. KubeVirt generates the CPU `ResourceClaim`.
 - **Scheduler-visible allocation:** The synthesized claim is scheduled through standard DRA (`ResourceClaim`, `DeviceClass`, `ResourceSlice`) instead of kubelet-local CPU Manager.
 - **Better lifecycle management:** The driver manages allocation, reservation, cleanup, and reclaim of unused CPUs.
 - **Composable with other DRA devices:** The virt-launcher pod can carry the CPU claim alongside GPU/NIC claims from VEP #10.
 
 ## Goals
 
-- Enable KubeVirt VMs to consume CPU resources via DRA using externally supplied DRA drivers (primarily [`dra-driver-cpu`](https://github.com/kubernetes-sigs/dra-driver-cpu)) without new VMI API fields
+- Enable KubeVirt VMs to consume CPU resources via DRA using externally supplied DRA drivers (primarily [`dra-driver-cpu`](https://github.com/kubernetes-sigs/dra-driver-cpu))
 - Have virt-controller synthesize the CPU claim from the VMI CPU topology (`cpu.cores` and related host-CPU accounting)
+- For Beta, support CPU Manager and CPU DRA in separate worker pools in the same cluster
+- For Beta, support live compute migration between compatible CPU DRA workers and preserve existing CPU Manager migrations
 
 ## Non Goals
 
 - Deprecate kubelet CPU Manager support
 - Deploy or manage external DRA CPU drivers in-tree
-- Live migration of VMIs with DRA-pinned cpusets
+- Live migration of DRA-pinned VMIs in Alpha
+- Live conversion between CPU Manager and CPU DRA, and live storage or decentralized migration for CPU DRA in the initial Beta scope
+- CPU hotplug and post-copy live migration for DRA-backed VMIs in the initial Beta scope
 - Provide memory placement or NUMA memory binding via the CPU DRA driver
 - NUMA passthrough with CPU DRA is out of scope for this VEP and will be addressed in [VEP #115](../115-pcie-numa-topology-awareness/pcie-numa-topology-awareness.md).
 - `groupBy: machine` (opaque `cpuset` from an external scheduler). This VEP’s synthesized claim has no such assignment.
@@ -77,6 +81,7 @@ Key advantages:
 - As a user, I want exclusive DRA CPUs by setting `dedicatedCpuPlacement` the way I do today but with a dra-driver, without writing a `ResourceClaim`
 - As an admin, I want to control CPU allocation policies through DRA APIs (`DeviceClass`, driver mode) without modifying the VMI schema
 - As a user running heterogeneous workloads, I want the virt-launcher pod to carry both the synthesized CPU claim and my GPU/NIC claims so the scheduler can select a node where all resources are available
+- As an admin, I want to add a CPU DRA pool and live evacuate its workers while existing CPU Manager workloads keep their allocation and migration behavior
 
 ## Repos
 
@@ -85,8 +90,70 @@ Key advantages:
 
 ## Design
 
-This design introduces a new feature gate: `CPUsWithDRA`.
-The gate is behavioral only: with it disabled, `dedicatedCpuPlacement` keeps using kubelet CPU Manager. With it enabled, virt-controller synthesizes a DRA CPU claim for those VMIs.
+Alpha introduces `CPUsWithDRA`. With the gate disabled, `dedicatedCpuPlacement` uses kubelet CPU Manager. With it enabled, virt-controller synthesizes a DRA CPU claim for eligible dedicated-CPU VMIs. Beta separates feature availability from backend selection.
+
+### Beta coexistence and boot defaults
+
+A cluster can run CPU Manager (`cpuManagerPolicy: static`) on one worker pool and `dra-driver-cpu` (`cpuManagerPolicy: none`) on another. Separate pools let operators add DRA capacity while existing CPU Manager VMs keep booting and live migrating on their pool. A cluster with only CPU Manager workers can upgrade without deploying the driver. Each worker uses one backend and each live migration stays within its backend.
+
+The administrator scopes the driver DaemonSet to the DRA pool using its worker enrollment selector and configures a compatible `DeviceClass`. The administrator or their platform operator maintains the proposed `kubevirt.io/dra-cpu=true` node capability label after verifying the node has CPU Manager disabled, the driver is registered with kubelet, the runtime supports NRI pinning, and the driver publishes the compatible CPU resources. Clear the label before removing that configuration and when the node no longer meets those requirements. The enrollment selector can place the driver before its capability label is present.
+
+Virt-controller renders the CPU request before applying placement. CPU Manager launchers and migration targets keep their standard CPU requests and limits and require `kubevirt.io/cpumanager=true`. DRA launchers, volume-binding Pods and migration targets require the DRA capability label and carry a generated CPU claim. The scheduler also checks whether the claim fits the advertised capacity alongside the workload's other placement constraints. A DRA Pod with no fitting allocation stays Pending and reports the scheduling reason.
+
+#### Beta backend configuration
+
+The proposed `domain.cpu.allocationBackend` field accepts `CPUManager` or `DRA` with `dedicatedCpuPlacement: true`. A VM can override the cluster default in its VMI template. A standalone VMI sets the same field under `spec.domain.cpu`. The following fragments show the proposed API for review.
+
+```yaml
+# VirtualMachine
+spec:
+  template:
+    spec:
+      domain:
+        cpu:
+          dedicatedCpuPlacement: true
+          allocationBackend: CPUManager
+---
+# KubeVirt
+spec:
+  configuration:
+    cpuAllocation:
+      defaultBackend: DRA
+```
+
+An explicit choice wins. Virt-api defaults the VM template when a new VM requests dedicated CPUs without specifying a backend. It uses the KubeVirt CR default, then `CPUManager` if the cluster default is unset. Virt-api defaults a new standalone VMI in the same way. Controllers that replace standalone VMIs should save the explicit choice in their source manifests. Virt-controller uses the stored choice on subsequent VM starts. Changing the cluster default affects new choices. Editing the VM template changes the backend on the next cold start. A running launcher keeps its current backend, including during live migration.
+
+Check the effective `CPUsWithDRA` gate at admission and before creating each new DRA launcher, volume-binding Pod, or migration target. The upstream Beta default can be overridden by distributors or operators. A resolved DRA choice with the gate off fails with a clear reason and keeps its configured choice. CPU Manager starts and migrations continue with either gate state. Admission applies DRA-specific restrictions to the selected backend, so CPU Manager workloads can retain `numa.guestMappingPassthrough`. See [Beta upgrade and rollback](#beta-upgrade-and-rollback) for already-running workloads and the transition from Alpha.
+
+### Beta live migration
+
+Live compute migration preserves the backend of the running launcher Pod. For a dedicated-CPU VMI, the reserved CPU claim reference identifies a DRA launcher, including one using an Alpha named claim. Admission, `LiveMigratable` status and target rendering use the backend observed for the active launcher UID. If the source cannot be identified, wait for it to reconcile or fail with a clear reason. Migration placement still checks CPU compatibility, storage, affinity and version constraints.
+
+| Running source | CPU Manager destination | CPU DRA destination |
+| --- | --- | --- |
+| CPU Manager | Existing path, with the gate on or off | Deferred |
+| CPU DRA | Deferred | Supported when the gate is enabled and another compatible worker can satisfy the claim |
+
+For CPU DRA, the destination needs its own CPU allocation before the guest moves:
+
+1. Virt-controller creates or reuses a namespaced, VMI-owned `ResourceClaimTemplate` containing the source's effective grouped CPU request. Template reuse requires the same VMI UID and request spec. The target launcher references the template and exposes the reserved claim alias to the compute container.
+2. Kubernetes creates a separate `ResourceClaim` owned by the target Pod and allocates it on a different worker. The source retains its own claim and allocation during preparation. The target never references the source claim or copies its allocation status.
+3. The CPU driver prepares the allocation and NRI restricts the target compute container's cpuset. The existing dedicated-CPU migration pinning path maps vCPU, emulator and supported IO thread pins to the target CPUs. The guest keeps its CPU topology.
+4. Keep the source allocation until the migration completes, the target acknowledges a ready domain and takes ownership of the VMI, and the migration state permits source teardown. Kubernetes releases the allocation when normal source Pod cleanup ends its consumption. Target preparation and timeout alone cannot release the source allocation. On pre-cutover abort, keep the source claim while the source remains authoritative and clean up the failed target. If ownership has transferred, recovery preserves the active target and its claim through migration-object cleanup. A retry that creates a new target Pod gets a new claim.
+
+Initial DRA migration uses pre-copy with a fixed effective CPU count. If the migration policy allows post-copy, the DRA migration still uses pre-copy and the existing pause or abort behavior. CPU hotplug on a running DRA VMI would need a separate allocation-growth design. Reject a DRA migration with an in-flight CPU resize or a request that changes the running CPU allocation. The existing CPU Manager hotplug path continues.
+
+#### Beta cold-start accounting and volume binding
+
+Keep the named VMI-owned claim for cold starts and the `WaitForFirstConsumer` temporary Pod. Beta launches, temporary Pods and migration targets use native CPU accounting on the supported Kubernetes and driver versions. Their CPU claim supplies the exclusive CPU quantity without Alpha's mirrored compute-container CPU requests and limits. An already-running Alpha Pod keeps its mirrored requests, allocation and cgroup setup until retirement. Enabling the native accounting path for new Pods does not rewrite it. The supported upgrade must verify that the driver can preserve its prepared allocation and that the scheduler counts its CPU footprint once while it overlaps a claim-only target.
+
+[KEP 5517](https://www.kubernetes.dev/resources/keps/5517/#sharing-mapped-claims-across-pods) allows a directly mapped claim to have only one consuming Pod. KubeVirt sequences the storage-binding handoff:
+
+1. Schedule the temporary Pod with the named CPU claim and the unbound volumes. The scheduler finds a worker that can satisfy both.
+2. Once the PVCs are bound, stop the temporary Pod. Wait until it has stopped and Kubernetes has removed its UID from the claim's consumer reservations before creating the real launcher. Keep the claim object and use normal Kubernetes deallocation and driver cleanup.
+3. Create the launcher with the named claim and the bound volumes. The scheduler checks the bound volumes' topology and allocates CPUs again if Kubernetes cleared the old allocation. If capacity was taken in the meantime, report why the launcher is Pending and retry through ordinary scheduling. Retain the volumes and their placement constraints.
+
+Reconciliation must resume this sequence after controller restart. Once volumes have bound, it must not recreate the temporary consumer. Migration targets always use their separate template-generated claim.
 
 ### Mutual exclusivity with guest NUMA passthrough
 
@@ -170,7 +237,7 @@ That NUMA confinement is the locality this VEP gets without a VMI NUMA API. It i
 
 If finer per-claim narrowing is ever needed (a specific NUMA node or socket among several), a CEL selector on the published group-device attributes can constrain which group the single request binds to. This VEP does not add that to the synthesized claim; grouping stays the admin’s `groupBy` choice.
 
-### No VMI API changes
+### Alpha VMI API
 
 Exclusive CPU allocation stays on the existing CPU fields:
 
@@ -199,7 +266,7 @@ Undersizing leaves virt-launcher unable to pin emulator/IO threads; oversizing w
 
 Virt-controller sizes the synthesized claim to `hostCPUs`, so claim-size consistency is by construction.
 
-### Component changes
+### Alpha component changes
 
 **virt-api**
 
@@ -237,7 +304,7 @@ When `CPUsWithDRA` is disabled, or the VMI sets `numa.guestMappingPassthrough`, 
 - Does **not** parse `DRA_CPUSET_*` or other per-claim CPU env vars (see [Per-claim DRA_CPUSET environment variables](#per-claim-dra_cpuset-environment-variables)).
 - The `dra-driver-cpu` NRI plugin pins the virt-launcher compute container's cgroup to the exclusive CPUs allocated to the synthesized claim. virt-launcher then sees the same isolated cpuset it sees today under kubelet CPU Manager.
 
-## API Examples
+## Alpha API Examples
 
 The [`dra-driver-cpu`](https://github.com/kubernetes-sigs/dra-driver-cpu) grouped-mode `ResourceSlice` examples are published at
 [dra-driver-cpu resourceslices examples](https://github.com/kubernetes-sigs/dra-driver-cpu/blob/main/docs/user/resourceslices-examples.md).
@@ -338,7 +405,7 @@ or an inline `CPUSource` that treats `dedicatedCpuPlacement` and `dra` as mutual
 Rejected as the default exclusive-CPU path. `cpu.dra` only exists to point at a claim the user already wrote.
 
 - It names the implementation (DRA) on the VM spec. `dedicatedCpuPlacement` already means “this VM needs exclusive host CPUs.” The later CPU Manager backing made that field *sound* like a kubelet mechanism; `cpu.dra` would leak the new mechanism in the other direction.
-- The user would have to know whether the node runs CPU Manager or a DRA CPU driver and rewrite the VM when that changes. With this VEP, the same `dedicatedCpuPlacement: true` spec works for both: gate off → CPU Manager; gate on → synthesized claim.
+- The user would have to know whether the node runs CPU Manager or a DRA CPU driver and rewrite the VM when that changes. `dedicatedCpuPlacement: true` expresses the exclusive CPU request in both stages. The Beta backend choice leaves claim synthesis and node placement to KubeVirt and the scheduler.
 - CPUs are a quantity plus exclusivity (and later, optional topology). GPUs and host devices are discrete attachments, so `claimName` / `requestName` on the device is natural. Copying that onto `domain.cpu` is the wrong shape.
 - The host CPU count is already `cores × sockets × threads` plus emulator and IO threads. Restating that in a `ResourceClaim` is verbose, easy to undersize, and requires knowing KubeVirt’s [CPU accounting](#cpu-accounting) formula. Regular VM authors should not need to be aware of this.
 
@@ -375,11 +442,13 @@ DRA is the Kubernetes API for scheduler-visible, topology-aware allocation. This
 This integration follows the existing DRA scalability model used for other device types (for example, GPUs and HostDevices).
 See [VEP #10](../10-dra-devices/vep.md#scalability) for details. virt-launcher does not watch `ResourceClaim` or `ResourceSlice`. It pins from the compute container's cgroup cpuset (the existing dedicated-CPU path).
 
-Virt-controller creates **one synthesized `ResourceClaim` per dedicated-CPU VMI** while `CPUsWithDRA` is on. It does not watch `ResourceSlice`. Claims are owner-referenced to the VMI, so they scale and garbage-collect with VMIs, not with guest vCPU count. 
+Alpha creates one synthesized `ResourceClaim` per DRA-backed VMI. Beta adds a Pod-owned claim for each DRA migration target. A migration can hold a source and a target allocation during handoff. These objects scale with the number of VMIs and launchers. Virt-controller does not need to watch `ResourceSlice`.
 
 Synthesized claims are grouped-mode (one consumable-capacity request per VM), so `ResourceSlice` size stays proportional to NUMA/socket groups rather than per-CPU devices.
 
 ## Update/Rollback Compatibility
+
+### Alpha upgrade and rollback
 
 Upgrade is compatible: there are no VMI API changes. With `CPUsWithDRA` disabled, `dedicatedCpuPlacement` keeps using kubelet CPU Manager.
 
@@ -400,12 +469,37 @@ Both old and new virt-launcher already use the dedicated-CPU cgroup path, so mix
 
 **Old controller / new launcher:** no CPU claim is synthesized. The new launcher uses the same cgroup path under CPU Manager.
 
+### Beta upgrade and rollback
+
+#### Preserve CPU backends before switching defaults
+
+1. Virt-operator records the pre-upgrade effective `CPUsWithDRA` setting and an upgrade-pending condition in KubeVirt status before rolling out the controllers that implement Beta defaulting. The compatibility stage preserves the old effective gate unless the administrator explicitly changes it. The upgraded API serves the new backend field and the controllers honor the pending condition before applying Beta defaulting. Old launchers keep their existing claims and pinning through the rollout.
+2. Once the new field is served, the administrator records the observed backend in the VM template for each running dedicated-CPU VM. Use the active launcher for that VM's VMI and the reserved CPU claim reference to identify DRA. For stopped VMs and running VMs whose launcher is unavailable, the administrator supplies the intended backend. GitOps and other external owners add the choice to their source manifests, including templates that recreate standalone VMIs.
+3. During the transition, virt-api requires an explicit backend on new dedicated-CPU VMs and VMIs. It leaves unset choices on existing VM templates for the administrator to fill. Virt-controller delays starts and automatic restarts of existing dedicated-CPU VMs until the template contains a recorded choice and reports the reason in VM status. A workload with a recorded backend can start subject to the effective gate and normal placement checks.
+4. After checking the stored VM templates and confirming external sources have been updated, the administrator sets the intended cluster default in the KubeVirt CR, including `CPUManager` for a cluster keeping the baseline. Virt-operator verifies the in-cluster inventory before clearing the upgrade-pending condition. The new default then applies to new workload choices. Existing recorded choices also cover VMs restarted automatically after the transition.
+
+#### Migrate a running Alpha workload
+
+Enable DRA migration after the rollout has a controller that can render a template-backed target and source and destination nodes running the desired, migration-capable virt-handler version. Require the desired handler image hash on both sides for the initial Beta DRA path. Exclude target nodes without the DRA capability label or a compatible CPU driver, claim class and native accounting configuration. The scheduler must still find capacity compatible with the VM's CPU model, CPU features, affinity and volumes.
+
+The original Alpha launcher can remain the source when its migration protocol and pinning behavior are supported by the upgraded components. Its VMI-owned named claim stays allocated on the source node. The upgraded controller synthesizes a fresh target claim using the same effective CPU request and a compatible driver and class. The VMI and guest CPU topology stay the same. After confirmed handoff, source Pod cleanup releases the Alpha allocation. The unallocated claim object can remain until VMI cleanup. If the upgrade changes the driver or class, preserve compatibility with the source's prepared allocation until it is released.
+
+#### Disable the gate or roll back
+
+Explicitly disabling the gate blocks new DRA launches and creation of new DRA migration targets. Running launchers retain their claims. Migration targets already created can complete or follow normal abort and cleanup. CPU Manager launches and migrations remain available. Keep the driver installed until its active allocations are released. To live evacuate DRA workers, leave the gate on and provide another compatible DRA worker with spare capacity. Moving a DRA VM back to CPU Manager for rollback requires an explicit backend change and a cold restart on a compatible worker.
+
 ## Functional Testing Approach
 
 - **Unit tests (Alpha):** all KubeVirt-owned behavior, including the negatives the design already implies. `hostCPUs` accounting; synthesized grouped claim (DeviceClass `dra.cpu`); claim attach/merge with user GPU/NIC claims; virt-api reject of `numa.guestMappingPassthrough` when the gate is on; virt-launcher continues to pin from the compute container cgroup cpuset; missing `dra.cpu` DeviceClass → virt-controller still creates the claim and virt-launcher pod, and the pod stays Pending; virt-controller fails pod creation only when the ResourceClaim cannot be created or the pod cannot be rendered.
 - **No mock e2e.** Allocation and NRI cgroup isolation require a DRA CPU driver. Without one the virt-launcher stays Pending on an unallocated claim. Claim rendering and the negatives above are unit-tested instead.
 - **Manual / external (Alpha):** validation with [`dra-driver-cpu`](https://github.com/kubernetes-sigs/dra-driver-cpu). Not an in-tree CI-gating lane.
 - **E2E (Beta):** in-tree CI-gating lane with real [`dra-driver-cpu`](https://github.com/kubernetes-sigs/dra-driver-cpu) (required for Beta and GA).
+  - Migrate an Alpha DRA VM after an in-place upgrade without restarting its original launcher first. Verify distinct source and target claims, unchanged guest CPU topology, target-local pinning and release of source capacity. Repeat from the template-backed launcher.
+  - Verify the supported upgrade with an Alpha source using mirrored CPU requests and a Beta target using native DRA accounting.
+  - Exercise insufficient capacity, abort and retry. Inject failures immediately before target acknowledgement and after ownership transfers. Verify that recoverable failures retain the allocation needed by the authoritative launcher and that cleanup releases only the retired allocation.
+  - Exercise `WaitForFirstConsumer` with native accounting on a node with capacity for one CPU claim. Verify sequential reservation, preserved volume topology, recovery through controller restart and a Pending launcher if the freed capacity is consumed.
+  - Test both pools in one cluster. Verify legacy migration with the gate on and off, the configured DRA boot default and per-VM override, an upgrade-time automatic restart with and without a recorded backend, and explicit gate disable before and after target creation.
+  - Exclude a worker running an older virt-handler, a worker with an incompatible driver or class, and a worker whose DRA capability label was removed. Verify that DRA CPU hotplug and post-copy are outside the supported path and that CPU Manager behavior is preserved.
 
 ## Implementation History
 
@@ -443,8 +537,9 @@ Both old and new virt-launcher already use the dedicated-CPU cgroup path, so mix
 ### Beta
 
 - Feature gate **on by default** (still disable-able)
+- Preserve CPU Manager workloads, including in clusters without the CPU DRA driver. Verify same-backend live migration, coexistence and the Alpha upgrade and rollback paths.
 - Depends on **`dra-driver-cpu`** publishing `nodeAllocatableResourceMappings` in `ResourceSlice` (KEP-5517 driver integration). Kubernetes kubelet/scheduler Alpha2 support already landed in **v1.37**.
-- Once the driver lands mappings, update KubeVirt so the virt-launcher pod is claim-only (drop mirrored `resources.requests/limits.cpu`) and relies on `pod.status.nodeAllocatableResourceClaimStatuses` for node accounting; resolve Beta QoS (Guaranteed vs Burstable with DRA accounting)
+- Once the driver lands mappings, use native DRA accounting on Beta launches and migration targets, drop mirrored CPU requests and limits, and verify the Alpha-to-Beta accounting and volume-binding handoff. Resolve Beta QoS with the supported Kubernetes and driver versions.
 - In-tree **CI-gating e2e** with `dra-driver-cpu`
 - User documentation
 
@@ -458,12 +553,14 @@ Both old and new virt-launcher already use the dedicated-CPU cgroup path, so mix
 
 - [Kubernetes Dynamic Resource Allocation](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/)
 - [Kubernetes ResourceClaim API](https://kubernetes.io/docs/reference/kubernetes-api/resource/resource-claim-v1/)
+- [KEP 4381 claim lifecycle](https://www.kubernetes.dev/resources/keps/4381/#ephemeral-vs-persistent-resourceclaims-lifecycle)
 - [KEP-5517: DRA node allocatable resources](https://github.com/kubernetes/enhancements/issues/5517)
 - [KubeVirt dedicated CPU resources](https://kubevirt.io/user-guide/compute/dedicated_cpu_resources/)
 - [CPU DRA driver](https://github.com/kubernetes-sigs/dra-driver-cpu)
 - [dra-driver-cpu how it works](https://github.com/kubernetes-sigs/dra-driver-cpu/blob/main/docs/user/how-it-works.md) (`DRA_CPUSET_*` via CDI, NRI cgroup pinning)
 - [VEP #10 (DRA devices)](../10-dra-devices/vep.md)
 - [VEP #115 (PCIe NUMA topology awareness)](../115-pcie-numa-topology-awareness/pcie-numa-topology-awareness.md)
+- [KubeVirt migration target version filtering](https://github.com/kubevirt/kubevirt/blob/e5f733befa1d442b1055d89e13a51708b9d41021/pkg/virt-controller/watch/migration/migration.go#L1052-L1072)
 
 ## Appendix: Phased follow-ups
 
@@ -475,7 +572,7 @@ Phases 1 and 2 are targeted for **KubeVirt v1.10**. Phase 3 is a later follow-up
 
 | Phase | VEP | Target | Who creates the claim | VMI API |
 | --- | --- | --- | --- | --- |
-| 1 | **This VEP (#152)** | **v1.10** | virt-controller: one exclusive CPU `ResourceClaim` from guest topology + extras | Existing fields only |
+| 1 | **This VEP (#152)** | **v1.10** (Alpha) | virt-controller: one exclusive CPU `ResourceClaim` from guest topology + extras. Beta migration targets use Pod-owned claims. | Existing fields in Alpha. Backend choice proposed for Beta. |
 | 2 | **VEP #300** | **v1.10** | **Provisioner:** aligned claim when CPU must land with GPU, NIC, or other devices | Existing fields only |
 | 3 | Follow-up | v1.11 | Advanced use cases. Examples include shared CPUs across VMIs and grouped sharing within a domain | Host-allocation intent on the VMI (API TBD); not DRA-shaped |
 
@@ -575,3 +672,4 @@ Exact field names and exclusivity vs `dedicatedCpuPlacement` are left to the v1.
 
 1. **`dra-driver-cpu` + [KEP-5517](https://github.com/kubernetes/enhancements/issues/5517):** Kubernetes v1.37 already provides kubelet/scheduler Alpha2 support for `DRANodeAllocatableResources`. The claim-only Beta path is blocked on `dra-driver-cpu` publishing `nodeAllocatableResourceMappings`.
 2. **Beta QoS after dropping CPU request/limit mirroring:** Alpha keeps **Guaranteed QoS** via mirrored `requests/limits.cpu`. Omitting those fields after mappings land avoids double-booking CPU against `Allocatable.cpu` but can make the pod Burstable. Decide in Beta whether claim-only VMs must stay Guaranteed or use Burstable with DRA cgroup accounting.
+3. **Beta API review:** Confirm the proposed per-VM and cluster API names and review the staged upgrade with operators that manage VM and VMI manifests.
