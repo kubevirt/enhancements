@@ -1,12 +1,5 @@
-# See the OWNERS docs at https://go.k8s.io/owners
+# See https://go.k8s.io/owners and README.md#reviewer-and-approver-roles.
 approvers:
-  - vladikr
-  - xpivarc
-  - iholder101
+  - enhancements-approvers
 reviewers:
-  - 0xFelix
-  - lyarwood
-  - EdDev
-  - enp0s3
-  - Barakmor1
-
+  - enhancements-process-reviewers

@@ -1,0 +1,57 @@
+# See https://go.k8s.io/owners and README.md#reviewer-and-approver-roles.
+# Aliases are local to this repository; changes in kubevirt/kubevirt do not sync here.
+aliases:
+  # Repository-wide approval authority. SIG paths reuse this group so that
+  # excluding parent reviewers does not change who can approve a VEP PR.
+  enhancements-approvers:
+    - vladikr
+    - xpivarc
+    - iholder101
+
+  # Review repository process, templates and shared documentation. Paths without
+  # their own OWNERS also fall back to this group; help route those VEPs to a SIG.
+  # Existing root reviewers are retained here, with their scope documented.
+  enhancements-process-reviewers:
+    - 0xFelix
+    - EdDev
+    - enp0s3
+    - Barakmor1
+
+  # Review VEPs across SIG paths for process consistency, completeness, testing
+  # and graduation criteria; complement the SIG-specific domain reviewers.
+  # Seeded from root reviewers after the individual removal in #570.
+  enhancements-vep-reviewers:
+    - 0xFelix
+    - EdDev
+    - enp0s3
+    - Barakmor1
+
+  # Review proposals and updates in the owning SIG's path, identify domain
+  # concerns and help the SIG find dedicated reviewers for each accepted VEP.
+  # Membership is a candidate pool, not a commitment to every VEP in that path.
+  # Initial SIG lists copied from kubevirt/kubevirt/OWNERS_ALIASES on 2026-12-08:
+  # https://github.com/kubevirt/kubevirt/blob/main/OWNERS_ALIASES
+  # SIGs maintain these lists here according to VEP review availability.
+  sig-compute-reviewers:
+    - victortoso
+    - fossedihelm
+    - lyarwood
+    - 0xFelix
+    - Barakmor1
+    - dasionov
+    - orelmisan
+    - Aseeef
+    - jschintag
+
+  sig-network-reviewers:
+    - EdDev
+    - RamLavi
+    - ormergi
+    - orelmisan
+
+  sig-storage-reviewers:
+    - awels
+    - akalenyu
+    - ShellyKa13
+    - alromeros
+    - Acedus

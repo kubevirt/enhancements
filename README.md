@@ -74,6 +74,58 @@ implementation is not lacking behind the VEP, following this non-exhaustive list
 2. Weekly check-in on progress of the Enhancement and its implementation
 3. Coordinate SIGs, reviewers and approvers in order to progress the Enhancement
 
+### Reviewer and approver roles
+
+[OWNERS_ALIASES](OWNERS_ALIASES) documents the reviewer groups and their membership.
+[OWNERS files](https://www.kubernetes.dev/docs/guide/owners/) attach those groups to
+paths so that Prow can select review candidates:
+
+| Path | Reviewer group | Review responsibility |
+| --- | --- | --- |
+| Repository root and paths without their own OWNERS | `enhancements-process-reviewers` | Review process, templates and shared documentation; help route VEPs without a SIG OWNERS file to the owning SIG. |
+| `veps/sig-compute/` | `enhancements-vep-reviewers`, `sig-compute-reviewers` | Review Compute design, scope, testing and graduation requirements. |
+| `veps/sig-network/` | `enhancements-vep-reviewers`, `sig-network-reviewers` | Review Network design, scope, testing and graduation requirements. |
+| `veps/sig-storage/` | `enhancements-vep-reviewers`, `sig-storage-reviewers` | Review Storage design, scope, testing and graduation requirements. |
+
+The shared `enhancements-vep-reviewers` group reviews proposals across the three SIG
+paths for process consistency, completeness, testing and graduation criteria, alongside
+the SIG groups' domain reviews. It starts with the root reviewers remaining after #570.
+The process and shared VEP groups have separate memberships so their responsibilities
+can evolve independently.
+
+These groups are pools of review candidates. Membership or an automatic review request
+does not establish a commitment to oversee every proposal in a path. As described in
+[SIG Review and Collaboration](#process), the owning SIG assigns dedicated reviewers
+for each accepted VEP. Record those agreed assignments on the VEP PR and tracking issue.
+Dedicated reviewers work with the author on the design and subsequent updates, check
+the testing and graduation requirements, and raise concerns with the owning SIG when
+review capacity or implementation progress changes.
+
+Cross-SIG acknowledgment remains a separate responsibility: each of Compute, Network
+and Storage provides the sign-off described in the process above. The author and owning
+SIG coordinate these reviews, including for proposals that live in only one SIG path.
+Path-based assignment does not request or enforce all of these acknowledgments.
+
+The `enhancements-approvers` group retains the repository's existing approval authority
+for all paths. Before issuing `/approve`, approvers check that the proposal has received
+the dedicated reviews and SIG acknowledgments required by the process and that outstanding
+concerns have been addressed. Reviewer aliases grant no additional approval authority.
+Approvers may also receive automatic review requests; this configuration does not disable
+Prow assignment.
+
+The SIG OWNERS files set `no_parent_owners: true` to exclude the root process reviewer
+pool, explicitly include `enhancements-vep-reviewers` alongside the SIG reviewer group,
+and reuse `enhancements-approvers` to preserve approval authority.
+Other paths continue to inherit the root owners. When adding another SIG OWNERS file,
+use the same pattern, add a documented reviewer alias and update the table above.
+
+Aliases are local to this repository. The initial SIG reviewer lists are seeded from
+[kubevirt/kubevirt's OWNERS_ALIASES](https://github.com/kubevirt/kubevirt/blob/main/OWNERS_ALIASES);
+Prow does not import them from another repository. SIGs should confirm members' availability
+for VEP reviews and maintain these lists through PRs here. Root owners maintain the process reviewer, shared VEP
+reviewer and repository approver groups. Changes to membership or responsibilities should
+update the alias comments and this documentation together.
+
 ### Release check-ins
 Both the release team and approvers of the VEPs are responsible for weekly check-ins, the outcomes of which will be posted on 
 the VEP's tracking issue. The following are the goals of the
