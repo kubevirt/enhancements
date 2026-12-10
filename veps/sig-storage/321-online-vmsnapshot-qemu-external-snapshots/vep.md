@@ -12,8 +12,8 @@
 
 Items marked with (R) are required *prior to targeting to a milestone / release*.
 
-- [ ] (R) Enhancement issue created, which links to VEP dir in [kubevirt/enhancements]
-- [ ] (R) Alpha target version is explicitly mentioned and approved
+- [x] (R) Enhancement issue created, which links to VEP dir in [kubevirt/enhancements]: https://github.com/kubevirt/enhancements/issues/321
+- [x] (R) Alpha target version is explicitly mentioned and approved
 - [ ] (R) Beta target version is explicitly mentioned and approved
 - [ ] (R) GA target version is explicitly mentioned and approved
 
@@ -94,7 +94,7 @@ needs to be established.
   use CSI VolumeSnapshots for the actual storage-level snapshot
 - Offline VM snapshots. This VEP focuses on online (running) VM snapshots
 - Incremental backup integration. CBT/incremental backup is a separate feature
-  ([VEP #25](https://github.com/kubevirt/enhancements/blob/main/veps/sig-storage/incremental-backup.md))
+  ([VEP #25](https://github.com/kubevirt/enhancements/blob/main/veps/sig-storage/25-incremental-backup/vep.md))
   that coexists with this proposal
 - Backup vendor integration. External backup providers (Velero, Kasten) that
   manage their own CSI snapshots currently use freeze/unfreeze hooks. Exposing
@@ -162,23 +162,25 @@ Phase 4: Cleanup scratch volume
 
 Freeze duration is sub-second regardless of disk count.
 
+External mode needs a running VM. A VM with a `lun` disk or a writable
+`shareable` disk is rejected, since libvirt cannot put an overlay on those.
+
 ### Phase 0: Scratch volume setup
 
 Before taking the snapshot, the snapshot controller:
 
-1. Sets the `OverlaySnapshotActive` condition on the VMI.
-2. Creates a PVC (`snap-scratch-{content-uid}`) sized to hold qcow2 overlay files
+1. Creates a PVC (`snap-scratch-{content-uid}`) sized to hold qcow2 overlay files
    for all disks during the overlay window. The scratch PVC inherits the
    storage class from the VM's first disk. The size can be set explicitly
    via `spec.overlayScratchSize`
    on the VMSnapshot. If not configured, a default size is used
    (see [Scalability](#scalability) for details).
-3. Hotplugs the PVC as a UtilityVolume to the VMI via JSON patch on
+2. Hotplugs the PVC as a UtilityVolume to the VMI via JSON patch on
    `spec.utilityVolumes` (same mechanism as [VEP #90 Utility Volumes](https://github.com/kubevirt/enhancements/blob/main/veps/sig-storage/90-utility-volumes/vep.md),
    same pattern as the incremental backup push-target PVC in [VEP #25](https://github.com/kubevirt/enhancements/blob/main/veps/sig-storage/25-incremental-backup/vep.md)).
-4. Adds a Kubernetes finalizer `snapshot.kubevirt.io/overlay-protection`
+3. Adds a Kubernetes finalizer `snapshot.kubevirt.io/overlay-protection`
    on the scratch PVC to prevent its deletion while overlays are active.
-5. Waits for the volume to reach `VolumeReady` or `HotplugVolumeMounted` status.
+4. Waits for the volume to reach `VolumeReady` or `HotplugVolumeMounted` status.
 
 ### Phase 1: QEMU atomic snapshot (overlay creation)
 
@@ -250,13 +252,14 @@ virt-launcher, for each disk:
    If already back on the base image, skip (idempotent). Is there an
    existing block job? Resume waiting instead of starting a new one.
 2. **Start commit**: `dom.BlockCommit(disk, "", "", 0, ACTIVE)` ([ref](https://libvirt.org/kbase/merging_disk_image_chains.html))
-3. **Wait for READY**: Parse domain XML for `<mirror ready='yes'>` attribute,
-   which reflects libvirt's internal state after receiving QEMU's
+3. **Wait for READY**: libvirt's block job event reports it, after QEMU's
    [`BLOCK_JOB_READY`](https://libvir-list.redhat.narkive.com/KKDmcDw5/libvirt-rfc-exposing-ready-bool-of-query-block-jobs-or-qmp-block-job-ready-event) event.
-   If the commit does not converge within 5 minutes (guest writes outpacing
+   If the commit does not converge within 4 minutes (guest writes outpacing
    the commit), the VM is paused to let it reach READY, then resumed after
-   the pivot.
-4. **Pivot**: `dom.BlockJobAbort(disk, PIVOT)` with retry (10x, 200ms backoff).
+   the pivot. A disk that is not ready after 5 minutes fails the commit.
+4. **Pivot**: The overlay is retired (renamed) first, then
+   `dom.BlockJobAbort(disk, PIVOT)`. The retired file is removed after the
+   pivot.
 5. **Verify**: Read domain XML and confirm the disk source is back on the
    original base image. If still on overlay, return error - do NOT proceed
    to cleanup.
@@ -274,7 +277,6 @@ requeues for retry.
 ### Phase 4: Cleanup
 
 Once all disks are back on their base images:
-- Remove the `OverlaySnapshotActive` condition from the VMI
 - Detach the utility volume via JSON patch
 - Remove the finalizer from the scratch PVC
 - Delete the scratch PVC
@@ -293,7 +295,6 @@ sequenceDiagram
     User->>SC: Create VMSnapshot
 
     Note over SC,VL: Phase 0: Scratch Volume Setup
-    SC->>SC: Set OverlaySnapshotActive condition on VMI
     SC->>SC: Create scratch PVC + finalizer
     SC->>VH: Hotplug as UtilityVolume
     VH->>VL: Mount scratch volume
@@ -310,7 +311,7 @@ sequenceDiagram
     QEMU-->>VL: OK
     VL->>QEMU: FSThaw
     QEMU-->>VL: OK
-    VL-->>SC: disk.img now read-only, overlays active
+    VL-->>SC: OverlaySnapshotActive=True (disk.img read-only, overlays active)
 
     Note over SC,CSI: Phase 2: CSI VolumeSnapshots (VM unfrozen)
     Note over VL: VM running normally,<br/>writes go to overlays
@@ -325,17 +326,16 @@ sequenceDiagram
     loop For each disk
         VL->>QEMU: BlockCommit (overlay to base)
         Note over QEMU: Sync overlay data<br/>into base image
-        QEMU-->>VL: mirror ready='yes'
+        QEMU-->>VL: BLOCK_JOB_READY
         VL->>QEMU: BlockJobAbort(PIVOT)
         QEMU-->>VL: OK
         VL->>VL: Verify disk back on base
     end
 
     VL->>VL: verifyAllDisksOnBase()
-    VL-->>SC: All disks back on base images
+    VL-->>SC: OverlaySnapshotActive=False (all disks back on base images)
 
     Note over SC,VH: Phase 4: Cleanup
-    SC->>SC: Remove OverlaySnapshotActive condition
     SC->>VH: Detach UtilityVolume
     SC->>SC: Remove finalizer, delete scratch PVC
 
@@ -345,9 +345,10 @@ sequenceDiagram
 
 ### Overlay state tracking
 
-A VMI condition `OverlaySnapshotActive` is set at Phase 1 and removed after
-commit (Phase 3). Only set during external snapshots, the existing flow is
-unaffected. The condition is checked by:
+Virt-launcher reports the state of the overlays on the VMI as the
+`OverlaySnapshotActive` condition. It is `True` from Phase 1 until every disk
+is back on its base image (Phase 3). Only set during external snapshots, the
+existing flow is unaffected. The condition is checked by:
 
 - **Migration**: blocks `startMigration()` - the overlay references the
   base image on the source node which would not exist on the target
@@ -360,104 +361,55 @@ unaffected. The condition is checked by:
 - **Disk resize**: skips resize in `syncDisks()` - resizing during overlay
   could cause size mismatch between overlay and base
 
+When the VM or the VMSnapshot goes away while the condition is `True`:
+
+- **VM stop or restart**: the overlays are committed during the graceful
+  shutdown. What is left is recovered when the VM starts again (see
+  [Crash recovery](#crash-recovery))
+- **VM deletion**: overlays that could not be committed are discarded, with
+  a `SnapshotOverlayDataDiscarded` warning event, since PVCs that outlive
+  the VM can then miss the latest writes
+- **VMSnapshot deletion**: the overlays are committed first
+
+A VMSnapshot fails when its VM stops or is deleted before all VolumeSnapshots
+have `CreationTime` set.
+
 ### Crash recovery
 
 If the VMI crashes or the pod is evicted while overlays are active (Phase 1
-through Phase 3), the overlay data on the scratch PVC must be merged back
-into the base images before the domain is created on the new VMI. The base images are at the
-application-consistent snapshot point, so the VM can boot from them without
-recovery, but post-snapshot writes in the overlays would be lost. A snapshot
-operation should not cause data loss beyond what a normal crash would cause.
+through Phase 3), the latest guest writes exist only in the overlays on the
+scratch PVC, and a commit that was running may have updated only some base
+images. A snapshot operation should not cause data loss beyond what a normal
+crash would cause, so the VM does not start on its base images. The scratch
+PVC stays protected by its finalizer, and the VM gets the
+`ManualRecoveryRequired` condition with reason `UncommittedOverlays`.
 
-The recovery uses offline `qemu-img commit` (not live block-commit) because
-the domain is gone and there is no running QEMU to perform a live merge.
-`qemu-img commit` is idempotent: the commit process never modifies the
-overlay's L2 tables, so it always finds the same set of allocated clusters
-to copy regardless of how many times it runs. If a crash occurs during
-Phase 3 block-commit, some disks may have already committed and pivoted
-back to base while others are still on overlay. For already-committed disks,
-the base already contains the overlay's data and the commit has no
-effect. For disks still on overlay, the commit merges the
-remaining data. It is safe to commit every overlay found on the scratch PVC
-without tracking per-disk pivot state.
+Starting the VM recovers the overlays:
 
-The VM controller detects recovery is needed via `vm.status.snapshotInProgress`
-and the VMSnapshotContent's `status.snapshotMode`. If the method is
-`"External"` and the scratch PVC exists, the VM controller attaches it as a
-utility volume. The snapshot controller reconciles cleanup once the VMI is
-Running without the `OverlaySnapshotActive` condition.
-
-The recovery flow:
-
-1. VMI crashes during overlay window (Phase 1-3). `RunStrategyAlways`
-   triggers VMI recreation automatically.
-2. The VM controller's `startVMI()` checks `vm.status.snapshotInProgress`,
-   looks up the VMSnapshot and VMSnapshotContent via direct API calls,
-   and checks `content.status.snapshotMode`. If not `"External"`,
-   no recovery is needed.
-3. The VM controller reads the scratch PVC name from the VMSnapshotContent,
-   verifies it exists, and patches it as a utility volume onto the new VMI. The VMI create admitter rejects
-   utility volumes at creation time, but the update admitter allows them
-   when the requester is a KubeVirt service account.
-4. Virt-handler gates domain creation on `hotplugVolumesReady()` until
+1. The VM controller finds the protected scratch PVC of the VM and checks
+   that every volume still uses the PVC its overlay was taken of. It creates
+   the VMI, then patches the scratch PVC onto it as a utility volume.
+2. Virt-handler gates domain creation on `hotplugVolumesReady()` until
    the scratch PVC is mounted.
-5. The pre-start hook in virt-launcher scans the scratch mount for
-   `ovl-*.qcow2` files. For each overlay, it reads the qcow2 backing
-   file header to find the corresponding base disk, then runs
-   `qemu-img commit` to merge the overlay into the base. The paths
-   resolve correctly because the disk PVCs are mounted at the same paths
-   in the new pod (`/var/run/kubevirt-private/vmi-disks/<volumeName>/disk.img`
-   for filesystem mode, `/dev/<volumeName>` for block mode).
-6. The domain starts with fully committed base images. The VMI reaches
-   Running.
-7. The snapshot controller cleans up the scratch PVC (detach, remove
-   finalizer, delete). The snapshot proceeds normally since the CSI
-   snapshot data is still valid.
+3. Virt-launcher validates every overlay on the scratch volume against its
+   base image and starts the domain on the overlays. After a crash in the
+   middle of the commit, some disks are already back on their base image.
+   Their overlays were retired (renamed) before the switch, so those disks
+   start on their base image.
+4. The overlays that remain are committed with the block-commit of Phase 3,
+   while the VM runs. The snapshot controller then cleans up as in Phase 4
+   and clears the condition.
 
-```mermaid
-sequenceDiagram
-    participant SC as Snapshot Controller
-    participant VMC as VM Controller
-    participant VH as Virt-Handler
-    participant VL as Virt-Launcher
+If the check in step 1 fails (the scratch PVC is gone or being deleted, or a
+volume of the VM now uses another PVC), the VM stays stopped. The ways out
+are to restore a completed snapshot, or to commit the overlays manually with
+`qemu-img commit` and set the `snapshot.kubevirt.io/overlays-committed`
+annotation on the VM to the UID of the scratch PVC.
 
-    Note over SC,VL: VMI crashes during overlay window (Phase 1-3)
-    Note over SC,VL: RunStrategyAlways recreates VMI
-
-    VMC->>VMC: startVMI(): snapshotInProgress is set
-    VMC->>VMC: GET VMSnapshot → Content → snapshotMode == External
-    VMC->>VMC: Derive PVC name, verify exists
-    VMC->>VMC: Patch utility volume onto VMI
-
-    VH->>VH: hotplugVolumesReady() gates domain start
-    VL->>VL: Pre-start hook: qemu-img commit for each overlay
-    VL->>VL: Domain starts on committed base images
-
-    SC->>SC: Scratch PVC exists, VMI Running, no condition
-    SC->>SC: Detach utility volume, delete scratch PVC
-    Note over SC: Snapshot proceeds normally
-```
-
-If recovery itself fails (for example `qemu-img commit` error), the virt-launcher
-exits and the VMI goes to Failed. The VM controller creates another VMI and
-the same recovery flow repeats. The scratch PVC is protected by its
-finalizer.
-
-If the VM is destroyed (not crashed) while overlays are active,
-`DestroyFlags()` terminates QEMU, which kills any active block jobs. The
-overlay files survive on the scratch PVC and the same recovery flow applies
-on the next VMI creation.
-
-If the scratch PVC is lost despite the finalizer, the base images are
-consistent at the snapshot point but post-snapshot writes are lost. The VM
-controller does not find the PVC, skips recovery, and the VM starts normally.
-
-If a crash happens during Phase 2, the VM controller proceeds with
-recovery regardless. The snapshot controller detects the crash during
-reconciliation, checks if all VolumeSnapshots have `status.creationTime`,
-and fails the VMSnapshot if any are incomplete. A crash during Phase 3
-does not require failing the snapshot since all CSI snapshots are already
-complete by that point.
+If a crash happens during Phase 2, the snapshot controller checks if all
+VolumeSnapshots have `status.creationTime`, and fails the VMSnapshot if any
+are incomplete. A crash during Phase 3 does not require failing the snapshot
+since all CSI snapshots are already complete by that point.
 If the VMSnapshot completed successfully, a VMRestore can recover the VM to
 the snapshot point.
 
@@ -497,8 +449,7 @@ status:
   conditions:
   - type: OverlaySnapshotActive
     status: "True"
-    reason: SnapshotInProgress
-    message: "Snapshot my-snapshot has active overlays"
+    reason: OverlaysReady
     lastTransitionTime: "2026-05-28T12:00:00Z"
 ```
 
@@ -519,8 +470,6 @@ status:
 The `snapshotMode` field indicates how the snapshot was taken. `"External"`
 means QEMU external snapshots were used (overlay-based flow). `"Direct"` means
 the standard CSI-only flow was used (freeze and snapshot the active disk).
-The VM controller checks this field during crash recovery to determine
-whether overlay commit is needed.
 
 ### Scratch PVC with finalizer
 
@@ -529,8 +478,6 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: snap-scratch-a1b2c3d4
-  labels:
-    snapshot.kubevirt.io/scratch: my-snapshot
   finalizers:
   - snapshot.kubevirt.io/overlay-protection
 spec:
@@ -650,10 +597,9 @@ On rollback, disabling the feature gate reverts VMSnapshot to the current
 sequential CSI path. No data migration is needed. Completed snapshots are
 restorable by any version, since the VolumeSnapshot CRs produced are
 standard Kubernetes objects with no format changes. If an external snapshot
-is in progress, it should be allowed to finish before rollback. If that is
-not possible (for example commit keeps failing), deleting the VMSnapshot before
-rollback lets the current version handle cleanup, but post-snapshot overlay
-writes will be lost in that case.
+is in progress, it should be allowed to finish before rollback. A VM with
+uncommitted overlays has to be recovered first (see
+[Crash recovery](#crash-recovery)).
 
 
 ## Functional Testing Approach
@@ -663,13 +609,19 @@ writes will be lost in that case.
   volume creation, external snapshot, CSI VolumeSnapshots, block-commit,
   cleanup, and successful restore
 - Windows VM testing to verify VSS writers remain stable after snapshot
-- Fallback to sequential path when guest agent is unavailable
 - Edge case coverage: pod kill during overlay window and during commit,
   concurrent snapshot requests, migration and backup blocked during
   overlay window
 
 
 ## Implementation History
+
+- v1.10 (Alpha): `ExternalVMSnapshot` feature gate, `snapshotMode` and
+  `overlayScratchSize`, scratch volume lifecycle, `ExternalSnapshot` and
+  `CommitSnapshot` RPCs, `OverlaySnapshotActive` condition and guards, crash
+  recovery.
+  [kubevirt/kubevirt#19360](https://github.com/kubevirt/kubevirt/pull/19360),
+  [kubevirt/kubevirt#19574](https://github.com/kubevirt/kubevirt/pull/19574)
 
 
 ## Implementation Phases
@@ -678,7 +630,7 @@ writes will be lost in that case.
   and virt-launcher implementation
 - Scratch volume lifecycle in the snapshot controller (creation, hotplug,
   sizing, finalizer, cleanup)
-- Snapshot controller integration with fallback to current flow
+- Snapshot controller integration
 - Edge case guards and overlay state tracking (migration, backup, unplug,
   resize, destroy)
 - Testing and hardening (unit, integration, Windows VSS, crash recovery)
@@ -690,7 +642,7 @@ writes will be lost in that case.
 
 ### Alpha
 
-Behind `ExternalVMSnapshot` feature gate, disabled by default.
+- [x] Behind `ExternalVMSnapshot` feature gate, disabled by default
 
 ### Beta
 
