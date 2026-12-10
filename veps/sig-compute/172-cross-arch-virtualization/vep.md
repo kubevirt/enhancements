@@ -4,7 +4,7 @@
 
 ### Target releases
 
-- This VEP targets alpha for version: v1.9.0, 1.10.0
+- This VEP targets alpha for version: v1.9.0, 1.10.0, 1.11.0
 - This VEP targets beta for version:
 - This VEP targets GA for version:
 
@@ -466,7 +466,7 @@ func kvmSupportedGuestArchitectures(caps *libvirtxml.Caps) []string {
 The detected architectures are advertised as node labels:
 
 ```
-kubevirt.io/cross-arch-kvm-aarch64=true
+kubevirt.io/kvm-arm64=true
 ```
 
 This allows the scheduler to prefer nodes with hardware cross-arch support
@@ -477,7 +477,7 @@ cross-architecture KVM support is not yet generally available.
 
 #### 6. Node Capability Labels
 
-In addition to the `kubevirt.io/cross-arch-kvm-<arch>` labels for hardware
+In addition to the `kubevirt.io/kvm-<arch>` labels for hardware
 acceleration, virt-handler advertises a general capability label for each
 guest architecture a node can run:
 
@@ -498,7 +498,7 @@ An s390x node with SAE hardware support would have:
 ```
 kubevirt.io/vm-arch-s390x=true     # native
 kubevirt.io/vm-arch-aarch64=true   # cross-arch hardware acceleration
-kubevirt.io/cross-arch-kvm-aarch64=true  # hardware KVM indicator
+kubevirt.io/kvm-arm64=true  # hardware KVM indicator
 ```
 
 virt-handler sets these labels based on:
@@ -765,7 +765,7 @@ The `emulationPolicy` field determines which scheduling case applies:
 - **`Hardware`**: The hard `kubernetes.io/arch` node selector is removed.
   A `requiredDuringSchedulingIgnoredDuringExecution` affinity permits nodes
   that either natively match the guest architecture **or** carry the
-  `kubevirt.io/cross-arch-kvm-<arch>` label. Software-emulation-only nodes are
+  `kubevirt.io/kvm-<arch>` label. Software-emulation-only nodes are
   excluded. Preferred affinities order native (weight 100) over hardware
   cross-arch (weight 50).
 - **`Software`**: The hard `kubernetes.io/arch` node selector is replaced by a
@@ -787,7 +787,7 @@ spec:
             values:
             - arm64
         - matchExpressions:
-          - key: kubevirt.io/cross-arch-kvm-arm64
+          - key: kubevirt.io/kvm-arm64
             operator: Exists
       preferredDuringSchedulingIgnoredDuringExecution:
       - weight: 100
@@ -800,7 +800,7 @@ spec:
       - weight: 50
         preference:
           matchExpressions:
-          - key: kubevirt.io/cross-arch-kvm-arm64
+          - key: kubevirt.io/kvm-arm64
             operator: Exists
 ```
 
@@ -817,7 +817,7 @@ constraints and soft preferences:
 3. **Add a preferred node affinity** for the guest architecture with maximum
    weight (100) so the scheduler *prefers* native-architecture nodes
 4. **Add a preferred node affinity** for hardware cross-arch KVM support with
-   weight 50, using the `kubevirt.io/cross-arch-kvm-<arch>` node label, so
+   weight 50, using the `kubevirt.io/kvm-<arch>` node label, so
    hardware-accelerated cross-arch nodes are preferred over software-only nodes
 
 This ensures that VMs only schedule on capable nodes, and the scheduler
@@ -1392,7 +1392,7 @@ characteristics are TBD.
 1. Add s390x guest support on AMD64/ARM64 hosts (software emulation)
 2. Add s390x host support for other guest architectures (software emulation)
 3. Implement libvirt capabilities parsing for cross-arch KVM detection and
-   `kubevirt.io/cross-arch-kvm-<arch>` node labels
+   `kubevirt.io/kvm-<arch>` node labels
 4. Extend `KvmDomainConfigurator` with `kvmSupportedGuestArchitectures`
    to prefer hardware acceleration (KVM) over software emulation (TCG)
 5. Implement `Hardware` emulation policy tier (enable it after hardware KVM
@@ -1448,6 +1448,8 @@ characteristics are TBD.
 - 2026-08-26: Update e2e test strategy and drop binary distribution requirement
   for software emulation.
 - 2026-08-26: Added `emulationPolicy` field for configuration
+- 2026-11-16: Update with work done during 1.10.
+- 2026-11-16: Add beta target
 
 ## Graduation Requirements
 
@@ -1483,12 +1485,12 @@ characteristics are TBD.
 - [ ] Documentation of performance limitations and use cases
 - [x] Cross-arch QEMU binaries included in virt-launcher image
 - [x] Validation that required QEMU binaries exist
-- [ ] User-facing documentation in kubevirt/user-guide covering feature gate
+- [x] User-facing documentation in kubevirt/user-guide covering feature gate
       enablement, supported architecture combinations, QEMU binary
       requirements, performance limitations, and example VMI specs
 - [ ] Basic test coverage for software emulation (E2E tests)
-- [ ] `emulationPolicy` field introduced and scheduling updated
-- [ ] Unit tests for policy precedence, enforcement, and webhook validation
+- [x] `emulationPolicy` field introduced and scheduling updated
+- [x] Unit tests for policy precedence, enforcement, and webhook validation
 - [ ] Decide if `emulationPolicy` should also replace `useEmulation` to consolidate emulation under a single setting
 
 ### Beta
@@ -1496,7 +1498,7 @@ characteristics are TBD.
 - [ ] Support for s390x in cross-architecture scenarios (all combinations,
       software emulation)
 - [ ] Libvirt capabilities parsing for cross-arch KVM detection and
-      `kubevirt.io/cross-arch-kvm-<arch>` node labels
+      `kubevirt.io/kvm-<arch>` node labels
 - [ ] `KvmDomainConfigurator` extended with `kvmSupportedGuestArchitectures`
       to prefer hardware acceleration (KVM) over software emulation (TCG)
 - [ ] Hardware acceleration path validated on SAE-capable hardware (if
