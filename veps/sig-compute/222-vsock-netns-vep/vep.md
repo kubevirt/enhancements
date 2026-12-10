@@ -94,6 +94,9 @@ for `local`-mode Pods.
   that have not yet adopted Linux 7.0 continue to function
 - Use the beta period to gather feedback on whether `global` mode support
   should be retained long-term or removed at GA
+- Let namespace `admin` and `edit` users access the VSOCK subresource of their
+  VMs without extra RBAC configuration, like `console`, `vnc` and
+  `portforward`
 
 ## Non Goals
 
@@ -117,6 +120,10 @@ for `local`-mode Pods.
 - As a **VM owner**, I want VSOCK connectivity to continue working transparently
   regardless of whether namespace confinement is active, with no changes to my
   `VirtualMachine` definitions.
+
+- As a **VM owner** with the namespace `admin` or `edit` role, I want to use
+  `virtctl ssh`, `scp` or `port-forward` with `--vsock` against my VMs without
+  asking a cluster administrator to create and bind an extra Role.
 
 - As a **guest application developer**, I want to expose a service over VSOCK
   and have external clients connect to it through the KubeVirt API (subject to
@@ -255,6 +262,19 @@ for a VM in a `local`-mode namespace:
    between `virt-handler` and the guest is needed
 4. Tears down the CID 2 listener after the handshake completes or fails
 
+### Change 5: Grant VSOCK access to default `admin` and `edit` roles
+
+`virt-operator` adds `get` on `virtualmachineinstances/vsock` in the
+`subresources.kubevirt.io` API group to the default `admin` and `edit`
+ClusterRoles, next to `console`, `vnc` and `portforward`. The `view` role
+does not get access, consistent with `console` and `vnc`.
+
+This does not expose more than `admin` and `edit` users can already reach:
+`portforward` already lets them connect to any port in their VMs, and the
+VSOCK subresource is scoped to VMs in namespaces where they hold the role.
+Access is proxied by `virt-handler` and does not depend on the node's VSOCK
+mode, so the grant applies to both `local` and `global` mode.
+
 ## API Examples
 
 No API changes are required. Existing specifications with
@@ -298,6 +318,13 @@ VSOCK with KubeVirt. Supporting both modes during beta gives operators time
 to adopt Linux 7.0 and provides a feedback period to decide whether `global`
 mode should be retained long-term or removed at GA.
 
+### Keep VSOCK out of the default roles
+
+Keep requiring cluster administrators to grant `virtualmachineinstances/vsock`
+through custom Roles. This was rejected because it makes VSOCK access harder
+to use than the equivalent `portforward` subresource without a security
+benefit, and namespace admins cannot grant the permission themselves.
+
 ### New feature gate for namespace confinement
 
 A separate `VSOCKNetNS` feature gate could independently control namespace
@@ -339,6 +366,9 @@ namespace, which cannot reach into local-mode namespaces. If `local` mode was
 configured, the administrator must reboot nodes to reset the sysctl back to
 `global` (it is write-once) before the old VSOCK behavior works again.
 
+The old `virt-operator` reconciles the default ClusterRoles and removes the
+`virtualmachineinstances/vsock` grant from `admin` and `edit`.
+
 ### GA upgrade
 
 Whether the GA release will require `local` mode or retain support for both
@@ -359,6 +389,8 @@ release notes for the preceding beta releases.
   cannot connect to the VM's VSOCK device when `local` mode is active
 - **Global mode test**: Verify that VSOCK continues to work on nodes without
   `child_ns_mode` support (global mode fallback)
+- **RBAC test**: Update `tests/access_test.go` to verify `admin` and `edit` can
+  `get` the VSOCK subresource while `view`, `migrate` and `default` cannot
 - **Existing tests**: Run `tests/vmi_vsock_test.go` to ensure no regressions
 
 ## Implementation History
@@ -395,6 +427,8 @@ confinement support as part of the graduation:
   (unconditionally, both modes)
 - [ ] gRPC CA service on-demand per-Pod-namespace in `local` mode; permanent
   service kept for `global` mode
+- [ ] Default `admin` and `edit` ClusterRoles grant access to
+  `virtualmachineinstances/vsock` (missed in v1.10.0, backported to v1.10.z)
 - [ ] Unit and functional tests covering both modes
 - [ ] Documentation updated with namespace confinement behavior and kernel
   requirements
