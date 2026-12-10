@@ -145,6 +145,15 @@ All VEP updates and implementation work are tied to the [KubeVirt release cycle]
 > If it's not ready, slip the target via a VEP update rather than merging the
 > bump PR anyway.
 
+#### Graduation target discipline
+
+- A VEP declares at most one incomplete graduation target at a time.
+- The target must be the current release or the immediately upcoming one.
+- Do not pre-declare future stages (e.g. Alpha in vX, Beta in vX+1, GA in vX+2).
+- Each next stage requires a VEP update during that cycle's design phase.
+- Completed stages keep the release they landed in. If the active target
+  slips, update it to the new release.
+
 [Removal](#removal) of features is widely discussed later
 in this document.
 
