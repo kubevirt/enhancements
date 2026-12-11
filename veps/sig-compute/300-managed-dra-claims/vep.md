@@ -17,37 +17,28 @@ Items marked with (R) are required *prior to targeting to a milestone / release*
 
 ## Overview
 
-This proposal adds managed DRA claim generation to KubeVirt via a new
-`ManagedClaimProvisioner` CRD. Admins create provisioner objects that
-encode DeviceClass names and the name of the provisioner controller.
-Users reference a provisioner by name in the VMI spec and declare their
-devices as they do today. The managed-claim framework invokes the
-provisioner to generate the `ResourceClaim` automatically.
+This proposal adds managed DRA claims: users list devices in the VMI and
+name a `ManagedClaimProvisioner`, and the `ResourceClaim` is generated for
+them. It extends
+[VEP-10 Appendix C](../10-dra-devices/vep.md#c-managed-resource-claims).
 
-The design extends the approach sketched in
-[VEP-10 Appendix C](../10-dra-devices/vep.md#c-managed-resource-claims)
-and incorporates feedback from the VEP-300 tracking issue discussion.
+How it works:
+
+1. An admin creates a `ManagedClaimProvisioner`, which maps device types
+   to DeviceClasses and names the controller that generates claims.
+2. A user references it in the VMI and lists devices as they do today.
+3. The provisioner controller generates a `ResourceClaim` with the device
+   requests and topology constraints.
+4. virt-controller references that claim in the launcher pod.
+5. The scheduler allocates the devices together.
 
 ## Motivation
 
-DRA claim authoring is complex. A user who wants a GPU and SR-IOV NIC
-co-placed on the same PCIe root must:
-
-1. Know the exact DeviceClass names deployed on their cluster
-2. Know topology attribute names (`resource.kubernetes.io/pcieRoot`)
-3. Author a `ResourceClaim` or `ResourceClaimTemplate` with per-device
-   requests and `matchAttribute` constraints
-4. Wire `claimName` and `requestName` references from the VMI spec into
-   the claim
-
-The VMI spec already says "I have a GPU and a NIC." The topology intent
-("put them on the same PCIe root") should not require re-expressing that
-in a separate Kubernetes object.
-
-With a `ManagedClaimProvisioner`, the admin selects the provisioner and
-provides DeviceClass mappings. Users reference the provisioner by name
-and declare their devices. The provisioner receives all device
-declarations for the managed claim and assembles the `ResourceClaim`.
+To place a GPU and a NIC on the same PCIe root today, a user must know the
+cluster's DeviceClass and topology attribute names, author a
+`ResourceClaim` with requests and constraints, and reference it from each
+device. The VMI already lists the devices. The user should only need to
+ask for them to be placed together, and the admin should supply the rest.
 
 ## Goals
 
@@ -58,16 +49,18 @@ declarations for the managed claim and assembles the `ResourceClaim`.
   provisioner CRD
 - Support extensibility via independent provisioner controllers
 - Reuse existing device declaration patterns (`gpus[]`, `hostDevices[]`,
-  `networks[]`, CPU struct defined by VEP-152) as the source of truth
-  for claim generation
+  `networks[]`, `cpu.dedicatedCpuPlacement`) as the source of truth for
+  claim generation
 
 ## Non Goals
 
 - Replace explicit `resourceClaimName` or `resourceClaimTemplateName`
   references (these remain as power-user escape hatches)
-- Define CPU consumption behavior (owned by VEP-152)
+- Support shared CPUs, or mixed shared and exclusive CPUs; managed claims
+  request exclusive CPUs only
 - Define guest NUMA topology construction (owned by VEP-115)
 - Support live migration of DRA-backed devices
+- Align memory, or align devices by NUMA node (see Future Extensions)
 
 ## Definition of Users
 
@@ -98,48 +91,45 @@ declarations for the managed claim and assembles the `ResourceClaim`.
 ### Feature Gate
 
 All changes are gated behind `ManagedDRAClaims` (alpha, off by default).
+Each device type also needs its existing gate: `GPUsWithDRA`,
+`HostDevicesWithDRA`, `NetworkDevicesWithDRA`, or `CPUsWithDRA`.
 
-### Responsibility Boundary
+### CPU Claim Ownership
 
-- **User owns:** device declarations (`gpus[]`, `hostDevices[]`,
-  `networks[]`, CPU intent (`cores`, `dedicatedCpuPlacement`))
-- **Admin owns:** `ManagedClaimProvisioner` objects (DeviceClass
-  mappings and provisioner controller selection)
-- **Managed-claim framework owns:** provisioner-controller watches,
-  reconciliation helpers, and ResourceClaim lifecycle
-- **Virt-controller owns:** rendering managed claim references into the
-  launcher pod
-- **Claim provisioner owns:** desired ResourceClaim device requests and
-  constraints for one managed claim
-- **Scheduler owns:** device allocation, topology constraint satisfaction
+[VEP-152](../152-cpu-dra/vep.md) has virt-controller create a claim for a
+VMI's dedicated CPUs. To align CPUs with other devices, the managed claim
+must include them instead, so exactly one claim must provide them:
 
-### Scope Boundary with VEP-152
+- The provisioner adds a request named `cpu`, sized as VEP-152 specifies,
+  if the VMI sets `dedicatedCpuPlacement: true` and the
+  `ManagedClaimProvisioner` lists a `cpu` device type.
+- If a VMI has dedicated CPUs and managed claims, virt-controller waits
+  for those claims to exist and be owned by the VMI before it creates the
+  pod. The claims then decide, because their specs cannot change:
+  - **One has a `cpu` request:** the compute container uses it, and
+    virt-controller does not create its own claim.
+  - **None does:** VEP-152 applies unchanged.
+  - **Several do:** virt-controller emits a warning event and does not
+    create the pod.
 
-VEP-152 owns the CPU struct, its user-facing field name, the accounting
-formula, and virt-launcher CPU consumption. VEP-300 treats CPU as one
-of its device types and consumes whatever struct VEP-152 defines. See
-[VEP-152 (PR #414)](https://github.com/kubevirt/enhancements/pull/414).
+When a managed claim provides the CPUs, KubeVirt must treat the launcher
+pod as a VEP-152 CPU pod, even though it lacks VEP-152's generated claim.
+
+There is no fallback to an unaligned CPU claim, because that would
+silently drop the alignment the user asked for.
 
 ### External Dependencies
 
-- [KEP-6072](https://github.com/kubernetes/enhancements/issues/6072)
-  (standard topology attributes): GA in Kubernetes 1.37. Standardizes
-  `resource.kubernetes.io/numaNode`.
-- [KEP-5491](https://github.com/kubernetes/enhancements/issues/5491)
-  (list-typed attributes): alpha in Kubernetes 1.36. Required for
-  `pcieRoot` alignment with CPUs. The CPU DRA driver publishes `pcieRoot`
-  as a list (a CPU group is affine to multiple PCIe roots), while GPU/NIC
-  drivers publish it as a scalar. KEP-5491 redefines `matchAttribute` as
-  non-empty set intersection, enabling cross-device alignment. See
-  [dra-driver-cpu#114](https://github.com/kubernetes-sigs/dra-driver-cpu/issues/114).
+- `DRAConsumableCapacity`
+  ([KEP-5075](https://github.com/kubernetes/enhancements/issues/5075)),
+  on by default in Kubernetes 1.36: needed for CPU requests.
+- `DRAListTypeAttributes`
+  ([KEP-5491](https://github.com/kubernetes/enhancements/issues/5491)),
+  alpha in Kubernetes 1.36 and on by default in 1.38: needed to align CPUs
+  by `pcieRoot`, because a CPU group is local to several PCIe roots.
 - [dra-driver-cpu](https://github.com/kubernetes-sigs/dra-driver-cpu)
-  v0.2.0+: publishes `pcieRoot` list attribute in grouped mode (PR #163).
-- [KEP-5075](https://github.com/kubernetes/enhancements/issues/5075) (DRA
-  consumable capacity), building on partitionable devices
-  [KEP-4815](https://github.com/kubernetes/enhancements/issues/4815):
-  `DRAConsumableCapacity` gate, beta and on by default in Kubernetes 1.36.
-  CPU claims use DRA consumable capacity in grouped mode (see the CPU
-  section below).
+  v0.3.1+: needed for CPU requests. Aligning CPUs also needs
+  `--expose-pcie-roots` and the default `groupBy: numanode`.
 
 ### API Changes
 
@@ -152,7 +142,7 @@ provisioner controller name:
 apiVersion: kubevirt.io/v1alpha1
 kind: ManagedClaimProvisioner
 metadata:
-  name: pcie-aligned
+  name: example-all-types
 spec:
   # Identifies the controller responsible for claim generation.
   # Built-in: policy.kubevirt.io/aligner
@@ -180,76 +170,32 @@ spec:
     deviceClassName: sriov.example.com
 ```
 
-The provisioner receives the managed claim entry and every VMI device
-that references it. The provisioner chooses the generated
-`ResourceClaim.spec.devices.constraints`, including any upstream
-[`DeviceConstraint`](https://kubernetes.io/docs/reference/kubernetes-api/resource/resource-claim-v1/#DeviceConstraint)
-objects. KubeVirt does not expose provisioner-specific constraint or
-pairing policy in `ManagedClaimProvisioner.spec`.
+Each `deviceTypes` entry sets the DeviceClass for one kind of device:
 
-`deviceTypes` is a named list. The name maps VMI device declarations to
-the provisioner configuration: `cpu` maps to the CPU struct defined by
-VEP-152 (see [PR #414](https://github.com/kubevirt/enhancements/pull/414)), `gpu` to
-`domain.devices.gpus[]`, `hostDevice` to `domain.devices.hostDevices[]`,
-and `network` to `spec.networks[].resourceClaim`. `deviceClassName` names
-the admin-installed DeviceClass.
+| `name` | VMI field |
+| --- | --- |
+| `cpu` | `domain.cpu.dedicatedCpuPlacement` |
+| `gpu` | `domain.devices.gpus[]` |
+| `hostDevice` | `domain.devices.hostDevices[]` |
+| `network` | `spec.networks[].resourceClaim` |
 
-`opaque` is optional driver-specific configuration. When present, the
-provisioner renders a Kubernetes `DeviceClaimConfiguration` in
-`ResourceClaim.spec.devices.config`, with `requests` set to every
-generated request for that device type and `opaque` copied from the
-provisioner. This follows the ResourceClaim configuration model used
-for KubeVirt GPU DRA claims.
+`opaque` is optional driver configuration, of type
+`resourcev1.OpaqueDeviceConfiguration`, copied into the generated claim.
+The API has no constraint settings: each provisioner controller chooses
+its own constraints.
 
-```go
-type ManagedClaimProvisionerSpec struct {
-	Provisioner string `json:"provisioner"`
-
-	// +listType=map
-	// +listMapKey=name
-	DeviceTypes []ManagedClaimDeviceType `json:"deviceTypes"`
-}
-
-type ManagedClaimDeviceType struct {
-	Name            string `json:"name"`
-	DeviceClassName string `json:"deviceClassName"`
-	Opaque          *resourcev1.OpaqueDeviceConfiguration `json:"opaque,omitempty"`
-}
-```
-
-The YAML fields map directly to this spec: `provisioner` identifies the
-controller, and each `deviceTypes[]` entry maps to
-`ManagedClaimDeviceType`. `ManagedClaimProvisioner` objects are
-cluster-scoped and discoverable via `kubectl get
-managedclaimprovisioners`, similar to how users discover StorageClass
-names for PVCs.
+`spec` is immutable: to change it, create a new `ManagedClaimProvisioner`.
+Users can discover these objects with `kubectl get
+managedclaimprovisioners`, as they do StorageClasses.
 
 #### Modified: `VirtualMachineInstanceResourceClaim`
 
-Add `ManagedClaimProvisionerName` as a third mutually-exclusive option:
-
 ```go
 type VirtualMachineInstanceResourceClaim struct {
-	// Name uniquely identifies this resource claim inside the VMI.
-	Name string `json:"name"`
+	// ... existing fields ...
 
-	// ResourceClaimName is the name of a ResourceClaim object in the
-	// same namespace as this VMI.
-	// Exactly one of ResourceClaimName, ResourceClaimTemplateName, or
-	// ManagedClaimProvisionerName must be set.
-	ResourceClaimName *string `json:"resourceClaimName,omitempty"`
-
-	// ResourceClaimTemplateName is the name of a ResourceClaimTemplate
-	// object in the same namespace as this VMI.
-	// Exactly one of ResourceClaimName, ResourceClaimTemplateName, or
-	// ManagedClaimProvisionerName must be set.
-	ResourceClaimTemplateName *string `json:"resourceClaimTemplateName,omitempty"`
-
-	// ManagedClaimProvisionerName references a cluster-scoped
-	// ManagedClaimProvisioner object that controls how the
-	// ResourceClaim is generated.
-	// The managed-claim framework passes VMI device declarations to
-	// the matching provisioner controller, which generates a ResourceClaim.
+	// ManagedClaimProvisionerName references the cluster-scoped
+	// ManagedClaimProvisioner used to generate the ResourceClaim.
 	// Exactly one of ResourceClaimName, ResourceClaimTemplateName, or
 	// ManagedClaimProvisionerName must be set.
 	// +optional
@@ -257,111 +203,53 @@ type VirtualMachineInstanceResourceClaim struct {
 }
 ```
 
-#### `GPU` and `HostDevice`
+A VMI can have several entries, and can mix managed and direct claims.
+Devices refer to them with the existing `claimName` and `requestName`
+fields.
 
-No new fields added to `GPU` or `HostDevice` by this VEP. The existing
-structs are used as-is with their `ClaimRequest` fields (`claimName`,
-`requestName`).
+### Claim Generation
 
-#### CPU (defined by VEP-152)
+For each managed claim entry whose provisioner it serves, a provisioner
+controller:
 
-The CPU struct shape and field name are defined by VEP-152 and may be
-renamed to avoid exposing DRA vocabulary in the user API. VEP-300
-consumes whatever CPU struct VEP-152 defines. See
-[VEP-152 (PR #414)](https://github.com/kubevirt/enhancements/pull/414)
-for the struct definition and accounting formula.
+1. Collects the VMI devices whose `claimName` matches the entry.
+2. Creates one request per device, named by its `requestName`, with the
+   DeviceClass for its type. It adds a `cpu` request if required (see CPU
+   Claim Ownership).
+3. Adds each `opaque` configuration, applied to that device type's
+   requests.
+4. Adds constraints. If there are two or more requests, the built-in
+   provisioner puts them all under one `resource.kubernetes.io/pcieRoot`
+   `matchAttribute` constraint.
+5. Creates the `ResourceClaim`, and retries on errors.
 
-VEP-300's only CPU-specific behavior: the generated CPU request uses
-DRA consumable capacity in grouped mode rather than whole-device count.
-The CPU DRA driver advertises one device per socket or NUMA node with a
-consumable capacity; a claim consumes a quantity of it. The generated
-request leaves `count` at its default of 1 and places the consumed
-quantity in `capacity.requests`.
+With the built-in provisioner, a device that does not publish `pcieRoot`
+cannot be in a claim with other devices. To use separate PCIe roots, users
+put devices in separate claims.
 
-### DeviceClassName Resolution
-
-DeviceClass names are defined in the `ManagedClaimProvisioner` CRD.
-The controller determines device type by which VMI field the device
-appears in:
-
-- `domain.devices.gpus[]` -> `deviceTypes[name=gpu]`
-- `domain.devices.hostDevices[]` -> `deviceTypes[name=hostDevice]`
-- `spec.networks[].resourceClaim` -> `deviceTypes[name=network]`
-- CPU struct (VEP-152) -> `deviceTypes[name=cpu]`
-
-### Claim Generation Algorithm
-
-```
-GenerateClaim(managedClaimContext) -> ResourceClaimSpec:
-
-  1. Collect device requests:
-     a. Scan domain.devices.gpus[] - for each GPU where
-        claimName == claimEntry.Name, look up DeviceClassName
-        from deviceTypes[name=gpu], create a
-        DeviceRequest with Name=requestName,
-        DeviceClassName=resolved, Count=1.
-     b. Scan domain.devices.hostDevices[] - same pattern,
-        using deviceTypes[name=hostDevice].
-     c. Scan spec.networks[] - for each network where
-        resourceClaim.claimName == claimEntry.Name, look up
-        DeviceClassName from deviceTypes[name=network],
-        create a DeviceRequest.
-     d. Scan CPU struct (VEP-152) - if claimName matches,
-        look up DeviceClassName from deviceTypes[name=cpu],
-        and create one DeviceRequest. CPUs use DRA consumable
-        capacity (grouped mode, Count defaults to 1); the
-        capacity quantity is derived from VEP-152's accounting
-        formula (see VEP-152).
-
-  2. Validate:
-     - At least one device must reference the claim.
-     - Every device type must have a DeviceClassName in the
-       provisioner CRD.
-     - No duplicate requestName values.
-
-  3. For each configured device type with opaque configuration, add a
-     DeviceClaimConfiguration with the generated request names for that
-     type and the configured opaque value.
-
-  4. The provisioner builds spec.devices.constraints from the full set
-     of collected requests. The built-in provisioner applies PCIe-root
-     topology alignment. NUMA alignment is deferred until a memory DRA
-     driver is available (see Future Extensions). Other provisioner
-     controllers define their own constraint-generation behavior.
-
-  5. Assemble ResourceClaim:
-     - Name: <vmi-name>-<claim-name>
-     - Namespace: vmi.Namespace
-     - OwnerReference: VMI (controller=true, for GC)
-     - Labels: kubevirt.io/managed-claim: <claim-name>,
-       kubevirt.io/managed-claim-provisioner: <provisioner-name>,
-       kubevirt.io/managed-claim-vmi: <vmi-name>
-     - Spec.Devices.Requests: collected requests
-     - Spec.Devices.Config: generated device configurations
-     - Spec.Devices.Constraints: collected constraints
-```
+virt-controller derives the claim's name and references it in the launcher
+pod. Except as described in CPU Claim Ownership, it does not wait for the
+claim: the pod stays pending until the claim is allocated. virt-launcher
+also derives the name, because it is part of the path to the device
+metadata.
 
 ### Managed-Claim Provisioning Framework
 
-The managed-claim framework is a reusable controller library. A
-provisioner controller uses it to watch matching VMIs and
-`ManagedClaimProvisioner` objects, collect the claim's devices, and
-create or update the generated `ResourceClaim`.
+KubeVirt's built-in controller for `policy.kubevirt.io/aligner` runs
+separately from virt-controller. virt-operator deploys it only while
+`ManagedDRAClaims` is enabled; removing it does not affect existing claims.
+Third parties can install their own controllers under other names, without
+changing KubeVirt. Each controller must:
 
-KubeVirt ships a separate topology-aligner controller for
-`policy.kubevirt.io/aligner`. A third party can install a separate
-controller for its own provisioner name. Provisioner controllers are
-not registered in virt-controller and do not need to be compiled into
-KubeVirt.
+- Create claims with the name, labels, owner reference, and annotation in
+  Implementation Details.
+- Create one request, for exactly one device, per VMI device that
+  references the claim, named by its `requestName`.
+- Add the `cpu` request as described in CPU Claim Ownership.
 
-The Go package that implements this framework is a convenience for
-in-tree and third-party controllers; it is not part of KubeVirt's
-staged, versioned API surface and carries no semver or deprecation
-guarantee. The stable compatibility boundary that an external provisioner
-depends on is the wire contract: the `ManagedClaimProvisioner` and
-`ResourceClaim` API shapes, the generated-claim labels, and the
-deterministic claim-naming algorithm. A controller that reproduces those
-directly keeps working even if the helper package is refactored.
+A Go package implements everything except the claim spec, which a
+provisioner supplies through this interface. The package has no
+compatibility guarantee; the requirements above are the stable contract.
 
 ```go
 type ClaimProvisioner interface {
@@ -379,7 +267,7 @@ type ManagedClaimDevices struct {
 	GPUs        []v1.GPU
 	HostDevices []v1.HostDevice
 	Networks    []ManagedClaimNetwork
-	CPU         *CPUDRASource // struct name defined by VEP-152, may change
+	CPU         *v1.CPU // set only when this claim owns the CPUs
 }
 
 type ManagedClaimNetwork struct {
@@ -388,124 +276,70 @@ type ManagedClaimNetwork struct {
 }
 ```
 
-`Devices` contains every declaration in the VMI that references
-`Claim.Name`; it is not limited to a single device request. This lets a
-provisioner choose its own request grouping and generate one or more
-upstream `DeviceConstraint` objects without exposing that grouping in
-the VMI or `ManagedClaimProvisioner` API.
-
-The framework is initialized with the provisioner name that its
-controller serves. The built-in topology-aligner controller uses:
-
-```go
-reconciler := managedclaim.NewReconciler(
-    "policy.kubevirt.io/aligner",
-    &aligner.Provisioner{},
-    client,
-    store,
-)
-managedclaim.NewController(reconciler, recorder,
-    vmiInformer, provisionerInformer, claimInformer)
-```
-
-For each `spec.resourceClaims[]` entry with
-`managedClaimProvisionerName != nil` whose referenced
-`ManagedClaimProvisioner.spec.provisioner` matches its configured name,
-the provisioner controller:
-
-1. Collects all VMI device declarations whose `claimName` matches the
-   managed claim entry and constructs `ManagedClaimContext`.
-2. Calls `GenerateClaim`.
-3. Sets the deterministic claim name, namespace, labels, and VMI owner
-   reference on the returned desired object.
-4. Creates or updates the `ResourceClaim` and retries reconciliation on
-   errors or observed changes.
-
-The generated claim has labels that identify the managed claim entry
-and provisioner:
-
-```yaml
-metadata:
-  labels:
-    kubevirt.io/managed-claim: <claim-entry-name>
-    kubevirt.io/managed-claim-provisioner: <provisioner-name>
-```
-
-Virt-controller does not invoke `GenerateClaim` and does not create or
-update managed claims. It derives the same deterministic claim name and
-renders it into the launcher pod's `resourceClaims` entry. Pod creation
-and ResourceClaim reconciliation proceed independently.
-
-```
-sync() -> check deletionTimestamp -> check dataVolumes ->
-  check topologyHints -> handleBackendStorage() ->
-  wait backendStorageReady ->
-  RenderLaunchManifest() -> createPod()
-```
-
-The scheduler and DRA allocation wait until the referenced ResourceClaim
-exists and becomes allocatable.
-
-### Reconcile Consistency
-
-Reconciliation reads the current ResourceClaim directly from the API
-server before deciding whether to create or update it, so it does not act
-on a stale informer cache. A create that loses a race with a concurrent
-create returns an already-exists error and is retried; the next reconcile
-finds the claim on the direct read and converges its spec. The framework
-provides this common behavior to provisioner controllers.
+`Devices` contains every device that references the claim, plus the CPUs
+if required, so constraints can span devices.
 
 ### Implementation Details
 
 **Claim naming:** the generated claim is named
-`<vmi-name>-<claim-name>`. If this exceeds the 253-character DNS subdomain
-limit, the name is built from a fixed-length prefix of both the VMI name
-and the claim name plus a short hash suffix (up to 123 characters of each
-name joined with a 5-character SHA-256 digest of the full untruncated
-name). Taking a prefix of both names keeps each recognizable even when one
-is long, and the digest keeps names that share a long prefix from
-colliding onto the same ResourceClaim.
+`<vmi-name>-<claim-name>-<hash>`, where `<hash>` is the first 8 characters
+of the lowercase hex SHA-256 digest of `<vmi-uid>/<claim-name>`. Only the first 121
+characters of each name are used, with trailing non-alphanumerics trimmed,
+so the result is a valid name of at most 253 characters.
 
-**Labels and ownership:** every generated ResourceClaim carries an owner
-reference to its VMI with `controller: true`, so owner-reference garbage
-collection removes it when the VMI is deleted. It also carries labels
-identifying the managed claim entry, the ManagedClaimProvisioner that
-configured it, and the VMI name. Recording the VMI name both on the owner
-reference and as a label lets claims be listed by VMI without walking
-owner references.
+The UID makes the name unique to one VMI instance. Without it, the
+launcher pod of a restarted VM could be scheduled against the previous
+VMI's claim, because the scheduler does not check the owner of a claim
+that a pod references by name.
 
-**Idempotency:** provisioner reconciliation is naturally idempotent. If
-the ResourceClaim already exists with the correct owner reference, the
-framework converges its spec to exactly what `GenerateClaim` returned.
-Because convergence is a full-spec replace and not a partial merge,
-`GenerateClaim` must return the complete desired spec, including any
-topology constraints. A provisioner must not rely on a separate later
-mutation (for example an admission webhook that adds constraints to the
-generated claim) to finish shaping it: the framework would revert that
-mutation on the next reconcile, and the two writers would fight
-indefinitely. Whatever policy a provisioner applies, it applies inside
-`GenerateClaim`.
+**Labels and ownership:** every generated ResourceClaim has the VMI as its
+controller owner reference, so garbage collection removes it with the VMI,
+and these labels:
 
-**RBAC:** the built-in provisioner controller needs `create`, `get`,
-`list`, `watch`, and `update` permissions on `resourceclaims` in the
-`resource.k8s.io` API group. The `update` verb covers adding and
-releasing the protection finalizer; the controller does not need
-`delete`, because owner-reference garbage collection removes a claim once
-its VMI is gone and the finalizer has been released. It also needs `get`,
-`list`, and `watch` on `virtualmachineinstances` and
-`managedclaimprovisioners` in the `kubevirt.io` API group, plus
-permission to emit events. It does not write VMI status: it reports
-failures as events, and virt-controller owns the aggregated VMI
-condition, preserving the single-writer invariant on VMI status.
-Third-party provisioner controllers need equivalent permissions in their
-own RBAC configuration.
+```yaml
+kubevirt.io/managed-claim: <claim-entry-name>
+kubevirt.io/managed-claim-provisioner: <ManagedClaimProvisioner-name>
+kubevirt.io/managed-claim-vmi: <vmi-name>
+```
 
-**Multiple managed claims per VMI:** a VMI can have multiple
-`resourceClaims[]` entries, each independently using
-`managedClaimProvisionerName`, `resourceClaimName`, or
-`resourceClaimTemplateName`. Each managed claim entry is reconciled
-independently. The pod can be created while claims are reconciling; DRA
-allocation waits for the corresponding claims.
+Label values are limited to 63 characters. A longer name becomes its first
+57 characters, plus `-` and the first 5 characters of the lowercase hex
+SHA-256 digest of the full name.
+
+**Updates:** `ResourceClaim.spec` is immutable, so each claim is created
+once and never updated. The `kubevirt.io/managed-claim-spec-hash`
+annotation records a hash of the spec. If the spec would later be
+generated differently, the controller emits one warning event on the VMI.
+It never creates claims for a VMI that is being deleted.
+
+**RBAC:**
+
+- Provisioner controllers, built-in or third-party: `create`, `get`,
+  `list`, and `watch` on `resourceclaims`; `get`, `list`, and `watch` on
+  `virtualmachineinstances` and `managedclaimprovisioners`; and permission
+  to emit events. The owner reference does not set `blockOwnerDeletion`,
+  which would need more permissions on some clusters.
+- virt-controller: `get`, `list`, and `watch` on `resourceclaims`, to read
+  claim ownership and the `cpu` request.
+- virt-api: `get`, `list`, and `watch` on `managedclaimprovisioners`, for
+  validation.
+- All authenticated users: `get` and `list` on `managedclaimprovisioners`,
+  so that they can discover them.
+
+Provisioner controllers do not write VMI status: they report failures as
+events, and virt-controller owns the aggregated VMI condition.
+
+**Security:** a provisioner controller can read every VMI, including inline
+cloud-init secrets, and create claims in every namespace, so admins should
+install only ones they trust. Users can get devices through a provisioner
+without permission to create ResourceClaims. Admins limit this with
+namespace quotas.
+
+**Migration:** a VMI with managed claims is not live-migratable, because
+the target pod would reference claims already allocated to the source.
+virt-handler must report this in the `LiveMigratable` condition, so that
+node drains do not wait on a target pod that cannot be scheduled, and
+virt-controller must not create a migration target pod.
 
 ### Validation
 
@@ -521,63 +355,39 @@ The validating webhook enforces:
 4. **Immutability:** `managedClaimProvisionerName` cannot be changed
    after VMI creation.
 5. **Device coverage:** at least one device declaration must reference
-   each managed claim entry (no empty claims).
+   each managed claim entry (no empty claims). CPUs do not count.
 6. **Device type configuration:** `deviceTypes[].name` must be unique
    and one of `cpu`, `gpu`, `hostDevice`, or `network`. Every device type
    referenced by devices in the managed claim must have a non-empty
    `deviceClassName`. When `opaque` is set, its `driver` must be set.
 7. **Unique request names:** no duplicate `requestName` values within
    a managed claim.
+8. **CPU claim ownership:** if the VMI sets `dedicatedCpuPlacement`, at
+   most one managed claim entry may use a provisioner that lists `cpu`,
+   and only while `CPUsWithDRA` is enabled.
+9. **Reserved request name:** devices in a managed claim cannot use
+   `requestName: cpu`.
+10. **Provisioner immutability:** `ManagedClaimProvisioner.spec` cannot
+    be changed.
+
 ### Error Handling
 
-Provisioner controllers report their own failures as Kubernetes events
-on the VMI; they do not write VMI status. virt-controller aggregates the
-state of the generated ResourceClaims into a single `ManagedClaimsReady`
-condition on the VMI, which is diagnostic and not a pod-creation
-readiness handshake.
+Provisioner controllers report failures as
+`FailedManagedClaimProvisioning` events on the VMI. virt-controller sets
+the VMI's `ManagedClaimsReady` condition to true once every managed claim
+exists and is owned by the VMI. The condition is diagnostic only.
 
-**Claim generation failure:** if a provisioner controller cannot
-generate a claim (for example, no DeviceClassName is resolvable), it
-emits a `FailedManagedClaimProvisioning` warning event on the VMI whose
-message identifies the managed claim entry, provisioner name, and error,
-and retries on the next reconciliation. While a managed claim is still
-missing, virt-controller reports the VMI `ManagedClaimsReady` condition
-as false with reason `NotAllManagedClaimsReady`; the reason becomes
-`AllManagedClaimsReady` once every managed claim has been generated. The
-launcher pod remains pending until the claim exists and can be
-allocated.
-
-**ResourceClaim deleted externally:** every managed ResourceClaim carries
-a KubeVirt finalizer. If an external actor deletes the claim while the
-owning VMI is still running, the finalizer holds the object in the API
-server (terminating but not yet removed) so the in-use DRA allocation is
-not torn down in the gap. The provisioner controller detects the pending
-deletion, removes its finalizer, and re-creates the ResourceClaim so the
-VMI is returned to a healthy, non-terminating state. When the owning VMI
-itself is being deleted, the controller removes the finalizer without
-re-creating, allowing owner-reference garbage collection to complete.
-
-**No provisioner controller:** if no controller serves the configured
-provisioner name, no matching ResourceClaim appears and the launcher pod
-remains pending. KubeVirt cannot distinguish this from a provisioner
-controller that is temporarily unavailable.
-
-**Colliding provisioner names:** `spec.provisioner` is a free-form string
-and its uniqueness is not enforced. If two controllers are configured
-with the same provisioner name, both match the same managed claims and
-each converges the generated ResourceClaim to its own desired spec, so
-they overwrite each other on every reconcile. Operators must give each
-provisioner controller a distinct name; enforcing uniqueness is out of
-scope.
-
-**VMI deletion during claim creation:** the controller checks
-`vmi.DeletionTimestamp` before creating claims. If the VMI is being
-deleted, the controller skips claim creation. Owner reference GC handles
-cleanup of any already-created claims.
+| Failure | Result |
+| --- | --- |
+| A claim cannot be generated, or no controller serves the provisioner | The VMI does not start. The controller, if any, retries. |
+| A claim with the same name is not owned by the VMI | The controller emits an event and does not touch it. A VMI without dedicated CPUs could still start on it, but the UID in the name makes this unlikely. |
+| An allocated claim is deleted | Kubernetes keeps it until the launcher pod finishes, so a running VMI is unaffected and KubeVirt needs no finalizer of its own. |
+| An unallocated claim is deleted | The controller re-creates it, unless the VMI is being deleted or has finished. |
+| Two controllers use the same provisioner name | The first to create the claim wins, and the other reports a spec mismatch. Admins must use distinct names. |
 
 ## API Examples
 
-### Single GPU
+### GPU + NIC + CPU on Same PCIe Root
 
 Admin creates provisioner:
 
@@ -585,159 +395,7 @@ Admin creates provisioner:
 apiVersion: kubevirt.io/v1alpha1
 kind: ManagedClaimProvisioner
 metadata:
-  name: gpu-default
-spec:
-  provisioner: policy.kubevirt.io/aligner
-  deviceTypes:
-  - name: gpu
-    deviceClassName: gpu.example.com
-    opaque:
-      driver: gpu.example.com
-      parameters:
-        apiVersion: gpu.example.com/v1alpha1
-        kind: GPUConfig
-        iommu:
-          backendPolicy: LegacyOnly
-          enableAPIDevice: true
-```
-
-User creates VMI:
-
-```yaml
-apiVersion: kubevirt.io/v1
-kind: VirtualMachineInstance
-metadata:
-  name: gpu-vm
-spec:
-  resourceClaims:
-  - name: my-gpu
-    managedClaimProvisionerName: gpu-default
-  domain:
-    devices:
-      gpus:
-      - name: gpu0
-        claimName: my-gpu
-        requestName: gpu
-    resources:
-      requests:
-        memory: 8Gi
-```
-
-Generated `ResourceClaim`:
-
-```yaml
-apiVersion: resource.k8s.io/v1
-kind: ResourceClaim
-metadata:
-  name: gpu-vm-my-gpu
-  labels:
-    kubevirt.io/managed-claim: my-gpu
-  ownerReferences:
-  - apiVersion: kubevirt.io/v1
-    kind: VirtualMachineInstance
-    name: gpu-vm
-    controller: true
-spec:
-  devices:
-    requests:
-    - name: gpu
-      exactly:
-        deviceClassName: gpu.example.com
-        count: 1
-    config:
-    - requests: [gpu]
-      opaque:
-        driver: gpu.example.com
-        parameters:
-          apiVersion: gpu.example.com/v1alpha1
-          kind: GPUConfig
-          iommu:
-            backendPolicy: LegacyOnly
-            enableAPIDevice: true
-```
-
-### GPU + NIC Co-Placed on PCIe Root
-
-Admin creates provisioner:
-
-```yaml
-apiVersion: kubevirt.io/v1alpha1
-kind: ManagedClaimProvisioner
-metadata:
-  name: pcie-aligned
-spec:
-  provisioner: policy.kubevirt.io/aligner
-  deviceTypes:
-  - name: gpu
-    deviceClassName: gpu.example.com
-  - name: network
-    deviceClassName: sriov.example.com
-```
-
-User creates VMI:
-
-```yaml
-apiVersion: kubevirt.io/v1
-kind: VirtualMachineInstance
-metadata:
-  name: gpu-nic-vm
-spec:
-  resourceClaims:
-  - name: aligned-devices
-    managedClaimProvisionerName: pcie-aligned
-  domain:
-    devices:
-      gpus:
-      - name: gpu0
-        claimName: aligned-devices
-        requestName: gpu
-      interfaces:
-      - name: rdma-nic
-        sriov: {}
-    resources:
-      requests:
-        memory: 16Gi
-  networks:
-  - name: rdma-nic
-    resourceClaim:
-      claimName: aligned-devices
-      requestName: nic
-```
-
-Generated `ResourceClaim`:
-
-```yaml
-apiVersion: resource.k8s.io/v1
-kind: ResourceClaim
-metadata:
-  name: gpu-nic-vm-aligned-devices
-  labels:
-    kubevirt.io/managed-claim: aligned-devices
-spec:
-  devices:
-    requests:
-    - name: gpu
-      exactly:
-        deviceClassName: gpu.example.com
-        count: 1
-    - name: nic
-      exactly:
-        deviceClassName: sriov.example.com
-        count: 1
-    constraints:
-    - matchAttribute: resource.kubernetes.io/pcieRoot
-      requests: [gpu, nic]
-```
-
-### Multi-GPU + NIC + CPU on Same NUMA Node and PCIe Root
-
-Admin creates provisioner:
-
-```yaml
-apiVersion: kubevirt.io/v1alpha1
-kind: ManagedClaimProvisioner
-metadata:
-  name: hgx-b200-quarter
+  name: pcie-aligned-cpu
 spec:
   provisioner: policy.kubevirt.io/aligner
   deviceTypes:
@@ -759,24 +417,20 @@ metadata:
 spec:
   resourceClaims:
   - name: all-devices
-    managedClaimProvisionerName: hgx-b200-quarter
+    managedClaimProvisionerName: pcie-aligned-cpu
   domain:
     cpu:
       cores: 16
-      dra:  # field name defined by VEP-152, may change
-        claimName: all-devices
-        requestName: cpus
+      dedicatedCpuPlacement: true
     devices:
       gpus:
       - name: gpu0
         claimName: all-devices
-        requestName: gpu0
-      - name: gpu1
-        claimName: all-devices
-        requestName: gpu1
+        requestName: gpu
       interfaces:
       - name: rdma-nic
-        sriov: {}
+        binding:
+          name: my-binding-plugin
     resources:
       requests:
         memory: 64Gi
@@ -793,23 +447,26 @@ Generated `ResourceClaim`:
 apiVersion: resource.k8s.io/v1
 kind: ResourceClaim
 metadata:
-  name: full-topology-vm-all-devices
+  name: full-topology-vm-all-devices-9c3be714
   labels:
     kubevirt.io/managed-claim: all-devices
+    kubevirt.io/managed-claim-provisioner: pcie-aligned-cpu
+    kubevirt.io/managed-claim-vmi: full-topology-vm
+  ownerReferences:
+  - apiVersion: kubevirt.io/v1
+    kind: VirtualMachineInstance
+    name: full-topology-vm
+    controller: true
 spec:
   devices:
     requests:
-    - name: cpus
+    - name: cpu
       exactly:
         deviceClassName: dra.cpu
         capacity:
           requests:
             dra.cpu/cpu: "16"
-    - name: gpu0
-      exactly:
-        deviceClassName: gpu.example.com
-        count: 1
-    - name: gpu1
+    - name: gpu
       exactly:
         deviceClassName: gpu.example.com
         count: 1
@@ -819,146 +476,60 @@ spec:
         count: 1
     constraints:
     - matchAttribute: resource.kubernetes.io/pcieRoot
-      requests: [gpu0, gpu1, nic]
+      requests: [cpu, gpu, nic]
 ```
 
-The built-in provisioner selected the GPU and NIC requests for the
-PCIe-root constraint. Its pairing and constraint policy is
-implementation behavior, not part of the `ManagedClaimProvisioner` API.
-The CPU DRA driver publishes `pcieRoot` as a list attribute (KEP-5491);
-`matchAttribute` uses set intersection.
-
-In alpha, only the PCIe-root constraint is emitted (see Future
-Extensions for NUMA alignment).
-
-The `cpus` request uses consumable capacity (see the CPU section above).
-The quantity (16) is derived from the guest vCPU count; the user never
-writes it directly.
+The CPU request is for 16 CPUs: 16 guest vCPUs, with no emulator or IO
+thread CPUs to add. The user never writes that quantity.
 
 ## Alternatives
 
 ### Alternative 1: Inline `managedClaim` on VMI spec
 
-The initial design (from
-[VEP-10 Appendix C](../10-dra-devices/vep.md#c-managed-resource-claims))
-placed device constraints (`matchAttribute` / `distinctAttribute`) and
-DeviceClass names directly on the VMI spec via a `managedClaim` field on
-`resourceClaims[]` and `deviceClassName` on each device declaration.
-Admin defaults were configured in the KubeVirt CR
-(`managedClaimDefaults`).
-
-Rejected because:
-- DeviceClass names and device constraints are admin concerns, not user
-  concerns. Putting them in the VMI leaks infrastructure details.
-- No extensibility for independent provisioner controllers without adding a
-  `controllerName` field (which duplicates what the CRD's `provisioner`
-  field does more cleanly).
-- Admin defaults in the KubeVirt CR are a single global config. The
-  CRD allows multiple provisioner profiles per cluster.
+[VEP-10 Appendix C](../10-dra-devices/vep.md#c-managed-resource-claims)
+puts DeviceClass names and constraints in the VMI, with defaults in the
+KubeVirt CR. Rejected because it exposes admin concerns to users, allows
+only one set of defaults per cluster, and cannot select an independent
+controller.
 
 ### Alternative 2: Webhook-based claim generation
 
-The claim generation logic runs in a mutating admission webhook instead
-of a controller. The webhook creates the ResourceClaim during VMI
-admission and replaces `managedClaim` with `resourceClaimName` before
-the VMI is persisted.
-
-Rejected because:
-- Creating Kubernetes objects during admission is an anti-pattern
-  (blocks the request, can leak objects if a downstream webhook
-  rejects the VMI).
-- No retry on failure (webhook fails, VMI creation fails).
-- Kubernetes made the same decision when implementing DRA extended
-  resources in the scheduler instead of a webhook.
+A mutating webhook creates the claim during VMI admission. Rejected
+because it cannot retry, and it leaks claims when the VMI is later
+rejected.
 
 ### Alternative 3: No KubeVirt managed-claim framework
 
-Users install a separate controller (for example, an external
-topology-aligning controller) that watches VMIs and generates
-ResourceClaims independently. KubeVirt has no managed-claim API or
-framework.
-
-Rejected because:
-- No standard contract between KubeVirt and separate controllers
-  (how does virt-controller know when to proceed with pod creation?).
-- Every external implementation reinvents the same integration
-  (naming, expectations, ownership).
-- KubeVirt should provide a built-in default implementation while
-  allowing independent provisioner controllers.
+An external controller watches VMIs and generates claims, with no KubeVirt
+API. Rejected because every controller would have to invent its own naming,
+ownership, and pod integration.
 
 ### Alternative 4: Label-selector provisioner with implicit claim routing
 
-A label-selector-based policy CRD (similar to MigrationPolicy) matches
-VMIs by label and routes them to a provisioner implicitly. The
-provisioner sees the VMI spec, decides which ResourceClaims to generate,
-and hands claim names to virt-controller through VMI status and a
-readiness condition. Direct `resourceClaimName` /
-`resourceClaimTemplateName` references would remain as an advanced
-opt-out. A related suggestion proposed routing all devices through this
-layer and deprecating (not removing) the per-device `claimName` /
-`requestName` fields in favor of the policy path as the recommended
-default.
+A policy CRD similar to MigrationPolicy selects VMIs by label. The
+provisioner decides which claims to generate and passes their names to
+virt-controller through VMI status. Rejected because:
 
-Rejected because:
-
-- **Precedence ambiguity and loss of the simple user path.** When both
-  an explicit `resourceClaims[]` entry and a label-matched policy apply
-  to the same VMI, the system must resolve which wins. MigrationPolicy
-  already has this problem (specificity-based resolution), and it is a
-  known source of confusion. The per-entry model avoids precedence
-  entirely: each entry is independently and unambiguously either direct
-  or managed. Additionally, if the policy path becomes the recommended
-  default and direct references are deprecated, users who want to author
-  a single ResourceClaimTemplate and reuse it across VMIs would need a
-  running provisioner controller even for trivial single-device claims.
-- **virt-launcher cannot resolve device metadata without spec-resident
-  claim names.** virt-launcher reads KEP-5304 device metadata (PCI
-  root, bus ID, NUMA) by file-path lookup keyed on `claimName` and
-  `requestName`. While virt-controller could read claim names from VMI
-  status and copy them into the pod spec, virt-launcher itself has no
-  Kubernetes API access to look up a provisioner CR or pod spec at
-  runtime. The claim and request names must be reachable from the VMI
-  spec that virt-launcher already holds. This is also load-bearing for
-  live migration: on the target node, kubelet and the DRA driver write
-  fresh metadata under the same claim/request key names, and
-  virt-launcher re-resolves them the same way. The key names must
-  remain stable and present in the target pod spec without an API
-  round-trip.
-- **Breaks multi-provisioner per VMI.** The current design allows
-  multiple `resourceClaims[]` entries on a single VMI, each backed by a
-  different provisioner. A label-selector-based policy resolves to one
-  winning policy per VMI (the MigrationPolicy precedent). Supporting
-  multiple labels selecting multiple provisioners introduces a
-  coordination problem (ensuring two provisioners acting on the same
-  VMI do not conflict), which the per-entry model avoids by
-  construction.
-- **Device-to-claim binding becomes implicit on the policy path.** With
-  explicit `claimName` / `requestName` on each device, the user
-  controls which devices share a claim and which get separate claims.
-  On the policy-matched path, that binding becomes an implementation
-  detail of the provisioner, which different provisioners may resolve
-  differently for the same VMI spec. The opt-out via direct
-  `resourceClaimName` preserves this control for users who need it, but
-  makes the two paths behave differently for the same logical operation.
-- **Reduced observability.** With implicit provisioner selection, no
-  VMI spec field identifies which provisioner was chosen or why. The
-  per-entry `managedClaimProvisionerName` makes the selection explicit
-  and inspectable without consulting external policy state.
+- A VMI could match a policy and also have explicit claims, so precedence
+  is unclear. A policy match also allows only one provisioner per VMI.
+- Users could not control which devices share a claim, or see in the VMI
+  which provisioner was chosen.
+- virt-launcher needs claim names in the VMI spec, because it finds device
+  metadata by them and has no Kubernetes API access.
+- Deprecating direct references, as a variant of this would, requires a
+  running provisioner controller even for a single-device claim.
 
 ## Implementation History
 
 - 2026-08-05: Initial VEP draft based on VEP-10 Appendix C design
-- 2026-08-11: Redesigned with ManagedClaimProvisioner CRD based on
+- 2026-08-11: Redesigned with the ManagedClaimProvisioner CRD, based on
   feedback from Alay Patel (VEP owner)
-- 2026-08-12: Added controller-based generation
-- 2026-08-13: Aligned CPU struct with VEP-152
+- 2026-12-11: Aligned with the merged VEP-152, and simplified
 
 ## Scalability
 
-Managed claim generation adds one `ResourceClaim` CREATE per managed
-claim entry during VMI reconciliation. This follows the existing DRA
-scalability model. See
-[VEP-10 Scalability](../10-dra-devices/vep.md#scalability).
+Each managed claim adds one `ResourceClaim` CREATE per VMI, as in
+[VEP-10](../10-dra-devices/vep.md#scalability).
 
 ## Update/Rollback Compatibility
 
@@ -971,40 +542,23 @@ scalability model. See
 
 ## Functional Testing Approach
 
-- Unit tests for framework reconciliation and `GenerateClaim`: single
-  device, multi-device, built-in topology constraint generation,
-  opaque configuration rendering, and error cases
-- Unit tests for validation: mutual exclusion, missing DeviceClassName,
-  invalid device type configuration, empty claims, duplicate request
-  names, and provisioner existence
-- Integration tests with fake ManagedClaimProvisioner objects (envtest)
-- Integration tests: provisioning failure emits a
-  `FailedManagedClaimProvisioning` event and holds `ManagedClaimsReady`
-  false, and successful reconciliation flips it to `AllManagedClaimsReady`
-- E2E: VMI with managed claim for GPU (requires DRA driver in CI)
+- Unit tests: claim generation, validation, CPU claim ownership, claim
+  naming and re-creation, and migration refusal
+- Integration tests (envtest): successful and failed provisioning, and a
+  provisioner recreated before pod creation
+- E2E: VMI with a managed GPU claim (requires a DRA driver in CI)
 
 ## Graduation Requirements
 
 ### Alpha
 
-- `ManagedClaimProvisioner` CRD (cluster-scoped)
-- `managedClaimProvisionerName` field on
-  `VirtualMachineInstanceResourceClaim`
-- Managed-claim framework and built-in topology provisioner
-  (`policy.kubevirt.io/aligner`)
-- API changes behind `ManagedDRAClaims` feature gate (off by default)
-- GPU, HostDevice, Network, and CPU support
-- Built-in PCIe-root topology constraint generation (NUMA deferred
-  until a memory DRA driver is available)
-- Opaque device configuration rendering
-- Controller-based claim generation with deterministic claim naming
-- User-visible provisioning failure condition
-- Independent provisioner controllers selected by `provisioner`
-- Validation
+- `ManagedClaimProvisioner` CRD and `managedClaimProvisionerName` field,
+  behind the `ManagedDRAClaims` feature gate (off by default)
+- Provisioning framework, and the built-in provisioner with PCIe-root
+  alignment
+- GPU, host device, network, and exclusive CPU support
+- Validation, RBAC, and failure reporting
 - Unit tests and mock e2e tests
-- Requires KEP-6072 (GA in Kubernetes 1.37)
-- `pcieRoot` alignment with CPUs requires KEP-5491 (alpha in Kubernetes
-  1.36)
 
 ### Beta
 
@@ -1019,37 +573,29 @@ scalability model. See
 
 ## Future Extensions
 
-- **Partition mode:** provisioner defines device counts and resources,
-  user references provisioner name without declaring devices
-- **Multiple DeviceClasses per device type:** array of DeviceClass
-  entries with names, devices reference by name
-- **Memory and hugepages:** when the CPU DRA driver adds memory
-  allocation support, memory can participate in managed claims
-- **NUMA alignment:** when a memory DRA driver is available, the
-  built-in provisioner can emit `matchAttribute:
-  resource.kubernetes.io/numaNode` constraints alongside the PCIe-root
-  constraint. The API and provisioner framework already support this; no
-  API changes are needed. Until then, emitting NUMA constraints would
-  misrepresent the system's guarantees, because memory is not guaranteed
-  to be co-located with the aligned devices.
-- **Passthrough / deferred-policy provisioner:** a provisioner that
-  generates claim requests without topology constraints, for clusters
-  that defer alignment to an external policy engine. Because the
-  provisioner still mints the owned, named, finalizer-protected claim,
-  the claim keeps every managed-claim guarantee while its device
-  selection is shaped elsewhere. This can run today as an independent
-  provisioner controller using the existing framework; KubeVirt may ship
-  a built-in one later.
+- **Partition mode:** the provisioner defines the devices, and users
+  reference it without declaring any.
+- **Multiple DeviceClasses per device type:** devices select one by name.
+- **Memory and hugepages:** included once a DRA driver can allocate memory.
+- **NUMA alignment:** also requires a memory DRA driver, because memory
+  cannot otherwise be guaranteed to be on the same node as the devices.
+- **Configurable alignment:** a StorageClass-style `parameters` field on
+  `ManagedClaimProvisioner`, so admins can choose one or more match
+  attributes and the device types each applies to. For example, GPUs and
+  NICs could share a `pcieRoot` while CPUs, GPUs, and NICs share a
+  `numaNode`. Deferred because alpha supports only `pcieRoot`.
+- **Passthrough provisioner:** generates no constraints, for clusters where
+  an external policy engine sets the alignment. Possible today as a
+  third-party controller.
 
 ## References
 
 - [VEP-10: Support GPUs with DRA](../10-dra-devices/vep.md) (Appendix C:
   Managed Resource Claims)
 - [VEP-115: PCIe NUMA Topology Awareness](../115-pcie-numa-topology-awareness/vep.md)
-- [VEP-152: Support CPUs with DRA (PR #414)](https://github.com/kubevirt/enhancements/pull/414)
+- [VEP-152: Support CPUs with DRA](../152-cpu-dra/vep.md)
 - [VEP-183: DRA for Network Devices](../../sig-network/183-dra-network/vep.md)
 - [ResourceClaim DeviceConstraint](https://kubernetes.io/docs/reference/kubernetes-api/resource/resource-claim-v1/#DeviceConstraint)
-- [KEP-6072: Standard Topology Attributes](https://github.com/kubernetes/enhancements/issues/6072)
 - [KEP-5491: List Types for Attributes](https://github.com/kubernetes/enhancements/issues/5491)
 - [KEP-5304: DRA Device Attributes Downward API](https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/5304-dra-attributes-downward-api)
 - [dra-driver-cpu#114: NIC/CPU alignment](https://github.com/kubernetes-sigs/dra-driver-cpu/issues/114)
