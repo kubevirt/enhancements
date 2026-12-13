@@ -384,6 +384,9 @@ Plugins can implement both launcher and node hooks for cohesive functionality.
 
 Similarly to the launcher hooks, `virt-handler` communicates with the relevant socket at pre-defined hook points.
 It provides a `NodeContext` struct to provide context to the plugin's DaemonSet.
+`NodeContext` carries the node name and the host-view PID of the VMI's virt-launcher process (0 at hook points where it isn't running).
+With it the plugin DaemonSet can act on the launcher from the host side, e.g. access its filesystem tree (`/proc/<pid>/root`) or its cgroups,
+and find the QEMU process through the same cgroup tree.
 
 #### Node hook points
 
