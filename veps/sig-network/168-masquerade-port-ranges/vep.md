@@ -5,7 +5,7 @@
 ### Target releases
 
 - This VEP targets alpha for version: v1.9
-- This VEP targets beta for version:
+- This VEP targets beta for version: v1.11
 - This VEP targets GA for version: 
 
 ## Release Signoff Checklist
@@ -14,7 +14,7 @@ Items marked with (R) are required _prior to targeting to a milestone / release_
 
 - [x] (R) Enhancement issue created, which links to VEP dir in [kubevirt/enhancements] (not the initial VEP PR)
 - [X] (R) Alpha target version is explicitly mentioned and approved
-- [] (R) Beta target version is explicitly mentioned and approved
+- [X] (R) Beta target version is explicitly mentioned and approved
 - [] (R) GA target version is explicitly mentioned and approved
 
 ## Overview
@@ -34,7 +34,7 @@ Presently, when using an interface of type `masquerade` all traffic gets forward
 
 ## Non Goals
 
-- Allowing combined use of `Ports` and `PortRanges` in the initial implementation
+- Allowing combined use of `Ports` and `PortRanges`
 - Supporting `PortRanges` on non-masquerade bindings
 - Supporting `PortRanges` on secondary multus interfaces
 - Forwarding ports to the `virt-launcher` pod itself instead of the guest VMI
@@ -56,7 +56,7 @@ Presently, when using an interface of type `masquerade` all traffic gets forward
 
 ## Design
 
-A new `PortRange` type will be added to the KubeVirt API:
+A new `PortRange` type is added to the KubeVirt API:
 
 ```go
 // PortRange represents a range of ports to forward to the virtual machine.
@@ -74,7 +74,7 @@ type PortRange struct {
 }
 ```
 
-The `PortRanges` field will be added to the existing `Interface` type and made mutually exclusive with the already present `Ports` field during the Alpha release:
+The `PortRanges` field is added to the existing `Interface` type and is mutually exclusive with the already present `Ports` field:
 
 ```go
 type Interface struct {
@@ -93,7 +93,7 @@ type Interface struct {
 
 The following validation rules will apply:
 
-- `PortRanges` and `Ports` cannot be used together in the same interface (Note: This mutual exclusivity constraint will be enforced for the Alpha release (v1.9) to simplify implementation; it may be relaxed in Beta or later).
+- `Ports` and `PortRanges` cannot be used together in the same interface.
 - `PortRanges` can only be used on interfaces of type `masquerade` (not on other bindings).
 - Use of `PortRanges` is not allowed on secondary multus interfaces (this feature is only for the pod interface).
 - For each range, the `start` field must be less than or equal to `end`.
@@ -102,22 +102,17 @@ The following validation rules will apply:
 - A maximum of 10 port ranges can be specified per interface.
 - Additional checks may be added for security and consistency as needed.
 
-#### Note on mutual exclusivity
-
-This decision is deliberate: mutual exclusivity between `Ports` and `PortRanges` will be required during Alpha (v1.9) to keep implementation and validation simple and predictable. The team will revisit this constraint during Beta based on Alpha feedback and may allow combined usage (for example: single ports together with ranges) in a later release.
-
 ### NFTables rules conversion
 
-The existing logic for converting ports specified in the VM/I specs to nftables rules (currently in `pkg/network/setup/netpod/masquerade/masquerade.go`) will be updated to handle port ranges. For each specified range, a single nftables rule will be created to cover the interval, optimizing the number of rules compared to specifying many single ports.
+The existing logic for converting ports specified in the VM/I specs to nftables rules (currently in `pkg/network/setup/netpod/masquerade/masquerade.go`) is updated to handle port ranges. For each specified range, a single nftables rule will be created to cover the interval, optimizing the number of rules compared to specifying many single ports.
 
 ### Feature Gate
 
-The feature will be guarded by a Feature Gate during Alpha and Beta.
-Proposed Feature Gate name: `PortRangesSpec`.
+The feature is guarded by the `PortRangesSpec` feature gate.
 
 ## API Examples
 
-The following example demonstrates a configuration using the newly defined `portRanges` field. Note how ranges of different protocols (TCP and UDP) are allowed to overlap. Note that in the Alpha phase, validation will enforce mutual exclusivity with the existing `port` field. 
+The following example demonstrates a configuration using the `portRanges` field. It also illustrates that ranges of different protocols (TCP and UDP) are allowed to overlap.
 
 ```yaml
 apiVersion: kubevirt.io/v1
@@ -142,9 +137,9 @@ spec:
           pod: {}
 ```
 
-### Validation error example (Alpha)
+### Validation error example
 
-The following shows an invalid VM manifest that uses both `ports` and `portRanges` on the same interface (not allowed during Alpha), and an example of the API server validation error that should be returned when attempting to create it.
+The following shows an invalid VM manifest that uses both `ports` and `portRanges` on the same interface, which is not allowed because the fields are mutually exclusive, and an example of the API server validation error that should be returned when attempting to create it.
 
 Invalid manifest:
 
@@ -293,6 +288,7 @@ The proposed modification poses no scalability problems: it can actually make fo
 - 2026-04-08: Added explicit validation checks and nftables rules conversion subsection under Design.
 - 2026-04-08: Added Alpha/Beta/GA graduation plan and Feature Gate strategy.
 - 2026-05-10: Minor Fixes, added E2E tests.
+- 2026-12-14: Beta graduation (v1.11): feature gate graduated to Beta and enabled by default; combined `Ports` + `PortRanges` usage deferred; E2E coverage in place.
 
 ## Graduation Requirements
 
@@ -305,9 +301,13 @@ The proposed modification poses no scalability problems: it can actually make fo
 
 ### Beta
 
-- [ ] Feature remains protected by a feature gate
-- [ ] Extended validation and functional coverage based on Alpha feedback
-- [ ] Decision recorded on whether combined `Ports` + `PortRanges` usage should be introduced in this phase or deferred
+- [X] Feature remains protected by a feature gate and is enabled by default
+- [X] Extended validation and functional coverage based on Alpha feedback
+- [X] E2E functional tests
+- [ ] User-guide documentation
+- [X] Decision recorded on whether combined `Ports` + `PortRanges` usage should be introduced in this phase or deferred (deferred)
+
+No external usage of the new `portRanges` field was reported during Alpha.
 
 ### GA
 
