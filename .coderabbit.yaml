@@ -15,5 +15,9 @@ knowledge_base:
     enabled: true
     filePatterns:
       - README.md
-      - veps/NNNN-vep-template/vep.md
-      - docs/feature-lifecycle.md
+      - files: veps/NNNN-vep-template/vep.md
+        applyTo: "veps/**"
+      - files: docs/vep-writing-guide.md
+        applyTo: "veps/**"
+      - files: docs/feature-lifecycle.md
+        applyTo: "veps/**"
