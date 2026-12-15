@@ -1,6 +1,14 @@
 # VEP 82: Plugin-based generalization of KubeVirt's virtualization stack #82
 
-## Release Signoff Checklist
+## VEP Status Metadata
+
+### Target releases
+
+- This VEP targets alpha for version: `1.11`
+- This VEP targets beta for version: `1.12`
+- This VEP targets GA for version: `1.13`
+
+### Release Signoff Checklist
 
 Items marked with (R) are required *prior to targeting to a milestone / release*.
 
