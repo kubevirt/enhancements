@@ -137,12 +137,12 @@ This VEP defines the feature gate, the `VirtualizationStackPlugin` registration 
 
 ### Feature Gate
 
-During alpha, `PluggableVirtualizationStack` is configured through the `KubeVirt` CR:
+`PluggableVirtualizationStack` is configured through the `KubeVirt` CR:
 
 - **Disabled:** preserve existing default-stack behavior and admission installation. No change in KubeVirt's behavior.
 - **Enabled:**
   - Case 1: No `VirtualizationStackPlugin` CR is registered: preserves KubeVirt's original functionality.
-  - Case 2: If a `VirtualizationStackPlugin` CR is registered, it's status is reported/maintained by KubeVirt. The default stack-specific admission webhooks/policies are not installed. VM/VMI admission is blocked till the ``VirtualizationStackPlugin` CR's status is Ready.
+  - Case 2: If a `VirtualizationStackPlugin` CR is registered, its status is reported/maintained by KubeVirt. The default stack-specific admission webhooks/policies are not installed. VM/VMI admission is blocked until the `VirtualizationStackPlugin` CR's status is Ready.
 - Alternate-stack runtime and admission integration also requires the existing `Plugins` gate.
 
 ### Pluggable Admission Wehbooks/Policies
@@ -252,22 +252,28 @@ Gate transitions, changes to a selected registration, and removal or rollback of
 
 ## Graduation Requirements
 
+The sections above describe the intended design. Alpha implements a subset; readiness monitoring, readiness-based workload admission gating, and the admission split are deferred to beta.
+
 ### Alpha
 
 - [ ] Introduce the `PluggableVirtualizationStack` feature gate and coordinate its use with the child proposals and dependent feature gates.
-- [ ] Install the `VirtualizationStackPlugin` CRD during operator bootstrap, before creation of the `KubeVirt` CR.
-- [ ] Define registration schema validation, administrative access, and how workloads select a registration consistently across stack components.
-- [ ] Verify through an explicit regression test that disabling the feature gate preserves pre-VEP behavior.
-- [ ] Separate stack-agnostic and stack-specific admission, reuse Structured Plugins admission references, and verify ownership for the default and alternative stacks.
+- [ ] Install the `VirtualizationStackPlugin` CRD during `virt-operator` bootstrap, before creation of the `KubeVirt` CR.
+- [ ] Define `VirtualizationStackPlugin` schema validation, administrative access, and how workloads select a registration consistently across stack components. Include an optional `status` field, left unpopulated in alpha.
+- [ ] Verify through explicit regression tests that disabling the feature gate, or enabling it without a stack registration, preserves pre-VEP behavior.
+- [ ] Implement all-or-nothing admission ownership: omit all KubeVirt admission webhooks and policies for registered custom stacks, with administrators supplying all required replacement admission through Structured Plugins.
 - [ ] Verify that admission ownership is preserved through operator reconciliation, upgrades, and certificate rotation, and that administrator-managed admission resources remain untouched.
-- [ ] Implement the virt-operator stack readiness controller and VM/VMI creation gate, including dependency loss, recovery, and current-generation checks.
+- [ ] Document administrator responsibility for verifying all the plugin dependencies before submitting workloads; Alpha stage has no readiness controller or readiness-based workload admission gate.
 - [ ] Verify that plugins may be installed after the `KubeVirt` CR and that core installation and readiness do not depend on stack readiness.
 - [ ] Define supported gate transitions, registration changes, stack removal, and rollback behavior.
 - [ ] Complete the child proposals and verify one alternative stack with its admission components end to end.
 
 ### Beta
 
-To be defined in a follow-up revision.
+- [ ] Separate stack-agnostic and stack-specific admission logic. Stack-specific admission logic would be moved to VAPs/MAPs installed by the `virt-operator`, while stack-agnostic admission logic will either remain in `virt-api`-based webhook or be moved to the CRD CELs. Stack-agnostic admission would be enabled for custom stacks as well.
+- [ ] Define and verify the alpha-to-beta admission ownership transition without admission gaps or conflicting mutation.
+- [ ] Implement the virt-operator controller that monitors referenced dependencies and populates `VirtualizationStackPlugin.status`.
+- [ ] Gate VM/VMI creation on `VirtualizationStackPlugin` stack readiness, covering missing dependencies, dependency loss and recovery, and unavailable APIs without disrupting running VMs.
+- [ ] Verify that readiness reconciliation tolerates late dependency installation and does not block KubeVirt core installation or readiness.
 
 ### GA
 
