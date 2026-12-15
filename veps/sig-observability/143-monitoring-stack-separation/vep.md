@@ -339,45 +339,46 @@ stronger than any per-command measurement, because it does not assume the caller
 
 Categories are plumbed in `virt-launcher` but only executed when a caller requests them. The
 `kubevirt-observability-controller` resolves its request set per VMI from the enabled metric
-allowlist, the guest OS family and the reported agent version, so a command is only issued when a
-metric that consumes it is enabled and the guest can answer it.
+allowlist, the presence of a guest agent and the reported agent version, so a command is only
+issued when a metric that consumes it is enabled and the guest can answer it.
 
-Every category below carries monitoring value. Those with a metric consumer are already in use,
-in either the `kubevirt-observability-controller` or core KubeVirt; those listing none consume no
-resources by being present, because the caches are lazy, so a category nobody requests is never
-executed and costs nothing beyond a map entry. They are listed so a future VEP proposing a metric
-has a starting point rather than re-deriving it.
+The controller requests seven categories in total. Two are libvirt-only, `domainStats` and
+`dirtyRate`, and reach no guest agent. The other five are the complete set of guest agent commands
+this feature issues:
 
 | Agent command | Agent since | Platforms | Cache | Metric consumer | Monitoring value |
 |---|---|---|---|---|---|
 | `guest-get-fsinfo` | 2.2 | Windows, Linux, FreeBSD | 5 min | `kubevirt_vmi_filesystem_capacity_bytes`, `kubevirt_vmi_filesystem_used_bytes` | Guest filesystem fill level is invisible from the host, which only sees block device usage. The sole source for alerting before a guest runs out of disk, and already shipped in `virt-handler` behind an existing alert. |
-| `guest-get-devices` | 5.2 | Windows | 5 min | `kubevirt_vmi_guest_device_driver_timestamp_seconds` | VirtIO driver name, version and date per device, so operators can find Windows guests on outdated drivers. Added by [VEP #385](../385-guest-device-info/vep.md) and consumed by its alert. No libvirt equivalent exists. |
-| `guest-get-osinfo` | 2.10 | all | 5 min | `kubevirt_vmi_guest_os_info` | Guest OS, kernel release and distribution, so fleet dashboards can group VMs by OS and find end-of-life or unpatched images. |
-| `guest-network-get-interfaces` | 1.1 | Windows, Linux | 5 min | `kubevirt_vmi_guest_interface_info` | Maps guest-side interface names, IP and hardware addresses to the VMI, which is what lets a network alert resolve to an address an operator can act on. |
+| `guest-get-devices` | 5.2 | Windows | 5 min | `kubevirt_vmi_guest_device_driver_build_number` | VirtIO driver name, version and date per device, so operators can find Windows guests on outdated drivers. Added by [VEP #385](../385-guest-device-info/vep.md) and consumed by its alert. No libvirt equivalent exists. |
 | `guest-get-host-name` | 2.10 | all | 5 min | `kubevirt_vmi_guest_hostname` | The name the guest believes it has, which is how in-guest agents and logs identify themselves and therefore the join key back to a VMI. |
 | `guest-get-timezone` | 2.10 | all | 5 min | `kubevirt_vmi_guest_timezone` | A wrong or drifting guest timezone silently misaligns in-guest timestamps against cluster metrics, a common and hard-to-diagnose cause of correlation gaps. |
-| `guest-get-load` | 10.0 | Windows, Linux | 20 s | `kubevirt_vmi_guest_load_1m`, `kubevirt_vmi_guest_load_5m`, `kubevirt_vmi_guest_load_15m` | Guest load average, separating a VM that is busy from one merely allocated. Already a shipped core metric, collected today by the existing poller rather than through `GetVMStats`, so it must migrate rather than be justified afresh. |
 | `guest-get-users` | 2.10 | Windows, Linux | 1 min | `kubevirt_vmi_guest_user_count` | Active login sessions separate an idle VM from one in use, supporting right-sizing and unexpected-access alerting. |
-| `guest-get-time` | 1.5 | all | 1 min | none | Guest clock offset against the host, which detects time drift before it breaks certificates, authentication and log correlation. |
-| `guest-get-vcpus` | 1.5 | Windows, Linux | 1 min | none | Which vCPUs the guest has brought online, confirming whether a CPU hotplug was actually taken up. |
-| `guest-get-cpustats` | 7.1 | Linux | 20 s | none | Per-CPU user, system, idle and I/O wait time inside the guest, distinguishing guest CPU pressure from host steal time. |
-| `guest-get-diskstats` | 7.1 | Linux | 20 s | none | Guest-side I/O counts and service times, separating guest I/O behaviour from host block device throughput. |
-| `guest-get-disks` | 5.2 | Windows, Linux | 5 min | none | Physical disks and partitions with SMART data, surfacing failing storage as the guest sees it. |
-| `guest-network-get-route` | 9.1 Linux, 11.0 Windows | Windows, Linux | 5 min | none | Guest routing table, explaining guest-side connectivity failures that look like network problems from outside. |
-| `guest-get-memory-block-info` | 2.3 | Linux | 1 min | none | Guest memory block size, a single small value. The cheap companion needed to interpret `guest-get-memory-blocks`. |
-| `guest-get-memory-blocks` | 2.3 | Linux | 30 min | none | Online state of each hotpluggable memory block, confirming whether a memory hotplug was onlined by the guest. The only command whose cost scales with guest size; see the note below. |
 
 Agent version and platform availability are taken from the
 [QEMU Guest Agent Protocol Reference](https://qemu-project.gitlab.io/qemu/interop/qemu-ga-ref.html).
 The version column matters for more than documentation: the controller's minimum of 5.2 for
-`guest-get-devices` matches the reference exactly, and the same gate should apply to any future
-category introduced recently. `guest-get-load` is the clearest example, introduced in agent 10.0.
+`guest-get-devices` matches the reference exactly, and the same gate must apply to any future
+category introduced recently.
+
+Every command in the table has a metric consumer in the
+`kubevirt-observability-controller` today. Commands plumbed in `virt-launcher` without a consumer
+are deliberately not requested, and are not justified here: each should arrive with the VEP that
+introduces the metric needing it, since adding one is a new field on the request and response and
+leaves the collection, caching, aggregation and scrape paths unchanged. They cost nothing in the
+meantime, because the caches are lazy and a category nobody requests is never executed.
+
+`guest-get-memory-blocks` is the clearest case for deferring. It is the only command whose cost
+scales with guest size, reading two sysfs files per 128MB memory block, so a 1TB guest means
+roughly 16K sysfs reads and a 4TB guest roughly 65K reads with a ~1.6MB response. The 30 minute
+time-to-live bounds how often that happens but not what it costs when it does, and that cost has
+not been measured. The VEP proposing a memory hotplug metric must measure it on a large guest
+first.
 
 #### How the controller narrows the request set
 
 The table above is the widest set any VMI can produce. The
-`kubevirt-observability-controller` narrows it per VMI through five independent gates, each of
-which can only remove categories. A category survives to the wire only if every gate allows it.
+`kubevirt-observability-controller` narrows it further per VMI through five independent gates, each
+of which can only remove categories. A category survives to the wire only if every gate allows it.
 
 1. **Collection is opt-in.** The `--enable-vmstats` flag defaults to off. With it off the
    controller never contacts the stats endpoint.
@@ -389,10 +390,11 @@ which can only remove categories. A category survives to the wire only if every 
    is requested and only the libvirt categories are. That field is populated by KubeVirt's own
    libvirt guest info poller, so the controller issues no agent command until KubeVirt has already
    confirmed a working agent. A VM with no guest agent installed therefore never receives one.
-4. **Guest OS family.** Beyond the four categories common to all guests, `guest-get-users` is
-   requested only for Windows guests and `guest-network-get-interfaces` only for Linux guests. The
-   family is read from the same reported OS id, so a command is not sent to a guest whose OS cannot
-   answer it.
+4. **Guest OS family.** `guest-get-devices` is the one command the agent implements on Windows
+   only, and it is requested only when the reported OS id is `mswindows`. The other four are
+   requested for every guest with an agent, and all four are implemented on both Windows and Linux.
+   The family is read from the same reported OS id, so a command is not sent to a guest whose OS
+   cannot answer it.
 5. **Guest agent version.** `guest-get-devices` is requested only when the reported agent version
    is 5.2 or newer, parsed from the version string the stats response carries. When the version is
    not yet known the controller requests a category that will cause the next response to report it,
@@ -408,15 +410,15 @@ the current cycle finishes.
 
 `virt-launcher` already runs an agent poller for every VMI with a connected agent, independently
 of this feature and of whether monitoring is installed, because it populates VMI status and the
-guest agent subresources. Seven of the eight categories in use overlap with what it already
+guest agent subresources. Four of the five guest commands in use overlap with what it already
 collects, and the two paths each issue their own agent commands:
 
 | Agent command | Already collected by the poller as | Poller interval |
 |---|---|---|
 | `guest-get-users` | `virDomainGetGuestInfo(USERS)` | 10 s |
-| `guest-get-osinfo`, `guest-get-host-name`, `guest-get-timezone`, `guest-network-get-interfaces` | `virDomainGetGuestInfo(INTERFACES, OS, HOSTNAME, TIMEZONE)` | 120 s |
-| `guest-get-load` | `virDomainGetGuestInfo(LOAD)` | 120 s |
+| `guest-get-host-name`, `guest-get-timezone` | `virDomainGetGuestInfo(HOSTNAME, TIMEZONE)` | 120 s |
 | `guest-get-fsinfo` | `guest-get-fsinfo`, issued directly | 300 s |
+| `guest-get-devices` | not collected by the poller | n/a |
 
 The incremental cost is therefore small, and for `guest-get-users` the new path is an order of
 magnitude slower than the poller it duplicates. For beta the duplication is accepted rather than
@@ -468,7 +470,9 @@ Timings are `virt-launcher`'s own, logged per command at verbosity 2, so they ex
 client and transport overhead.
 
 **Per-command cost.** Each category was requested on its own, cold once and then ten times
-in a row.
+in a row. `guest-get-osinfo` and `guest-network-get-interfaces` are measured here but not
+requested by the controller; they are kept because they widen the sample behind the cold and
+warm figures below.
 
 | Agent command | Cold ms | Warm median ms | Payload bytes |
 |---|---|---|---|
@@ -508,25 +512,96 @@ implementation tests for `VIR_ERR_ARGUMENT_UNSUPPORTED`, `VIR_ERR_OPERATION_UNSU
 `VIR_ERR_NO_SUPPORT`, which are codes 74, 84 and 3. The code it actually receives is 113, so
 the check can never match and the empty-success path is unreachable.
 
-[kubevirt/kubevirt#19632](https://github.com/kubevirt/kubevirt/pull/19632) fixes this by treating
-`VIR_ERR_AGENT_COMMAND_FAILED` as a rejection the cache should absorb, so a command the guest
-rejects records an empty result and is not re-issued until its window elapses. That closes the
-case measured here. It does not change the behaviour for errors the guest agent did not produce,
-such as `VIR_ERR_AGENT_UNRESPONSIVE` below, which are still surfaced and still leave the cache
-unstamped.
+[kubevirt/kubevirt#19632](https://github.com/kubevirt/kubevirt/pull/19632), now merged, fixes this
+by treating `VIR_ERR_AGENT_COMMAND_FAILED` as a rejection the cache should absorb, so a command the
+guest rejects records an empty result and is not re-issued until its window elapses. That closes
+the case measured here. It does not change the behaviour for errors the guest agent did not
+produce, such as `VIR_ERR_AGENT_UNRESPONSIVE` below, which are still surfaced and still leave the
+cache unstamped. The general form of that gap, and the fix for it, are covered under
+[An agent that hangs](#an-agent-that-hangs) below.
 
 **A missing guest agent is cheap.** When the
 agent channel is not connected libvirt does not wait out its five second timeout. It returns
 immediately with `VIR_ERR_AGENT_UNRESPONSIVE`, code 86, "QEMU guest agent is not connected".
 
-| Case | Per command | Whole request, 7 categories |
+| Case | Per command | Whole request, all 7 agent commands measured |
 |---|---|---|
 | Healthy guest, warm cache | 0.002 ms | 4.4 ms |
 | No guest agent at all | 0.37 to 0.70 ms | 3.4 to 6.0 ms |
 
 The five second libvirt timeout therefore applies only when an agent is connected but fails to
 answer, not when it is absent. Each of the seven commands still fails against an agentless guest,
-so the response carries seven errors, but the request completes in milliseconds.
+so the response carries seven errors, but the request completes in milliseconds. This is the worst
+case rather than the expected one: gate 3 above means the controller requests no guest command at
+all for a VMI reporting no agent, so it never issues this request in practice.
+
+#### An agent that hangs
+
+The remaining case is an agent that is connected but does not answer. It is not covered by the
+measurements above, which cover the healthy guest, the guest that rejects a command, and the guest
+with no agent at all. It is the expensive one, and it is the case the current implementation
+handles worst. The budgets along the path are:
+
+| Layer | Limit | Where |
+|---|---|---|
+| Controller poll | 30 s interval, 30 s per node, 10 nodes at a time | `kubevirt-observability-controller` |
+| `virt-handler` collection | 10 s | `collector.CollectionTimeout` |
+| `virt-handler` to `virt-launcher` gRPC | **5 s** | `cmdclient.shortTimeout` |
+| libvirt agent call | **5 s per command** | libvirt |
+
+The controller's 30 second per-node timeout is therefore never the binding constraint. The gRPC
+client budget is, and one hung command consumes all of it, so the deadline expires before
+`virt-launcher` finishes the first command of the loop. Three consequences follow, and this VEP
+commits to closing all three before beta.
+
+**One hung command suppresses the whole VMI's stats, including the libvirt ones.** `domainStats`
+and `dirtyRate` are collected before the agent commands and need no agent, but the response is
+only written once the whole loop finishes, so the client times out and the VMI returns an error
+and no data at all. This is a regression against the legacy path, where domain stats had their own
+RPC and could not be taken out by a guest agent.
+
+The fix is to make the scrape path non-blocking: `GetVMStats` serves agent data from the cache and
+never waits on an agent round trip. A read that finds the entry missing or past its window returns
+what is cached, marks the category accordingly, and triggers a single-flight refresh in the
+background, so the value lands for a later scrape. Response latency then depends only on local
+libvirt work, whatever the agent is doing. This keeps the caches lazy, because a category nobody
+requests is still never executed; it only changes *when* the refresh happens relative to the
+reply. The per-category `Response` fields already exist on `VMStatsResponse`, so partial results
+need no API change, and `GetVMStats` already accumulates sub-command errors rather than failing
+the call. The intent is in the code; what is missing is that a blocking call prevents the reply
+from being sent at all.
+
+Raising `shortTimeout` is explicitly not the fix. It would hold a `virt-handler` worker longer,
+move the failure to the 10 second collection timeout, and leave the blast radius unchanged.
+
+**Abandoned work keeps running.** The request context is not passed to the agent loop, so once the
+client has given up, `virt-launcher` still walks the remaining commands, up to five commands at
+five seconds against a 30 second poll interval. The fix is to honour the request context between
+commands, so an abandoned call stops at the next boundary instead of running to completion.
+
+**A failing command has no rate bound at all.** The cache records a timestamp only on success, so
+any error leaves the entry unstamped and the command is re-issued on the very next scrape. The
+window bounds the healthy path and does nothing on the failing one, which is where the cost is.
+
+[kubevirt/kubevirt#20367](https://github.com/kubevirt/kubevirt/pull/20367) closes this, by caching
+failures under their own window rather than the success window: one second, doubling per
+consecutive failure, capped at two minutes or the command's time-to-live, whichever is longer, and
+cleared as soon as the command succeeds. A transient error therefore does not blank a category for
+the length of its full window, and a persistent one is not retried on every scrape.
+
+It bounds the rate, not the cost of a single call, so it reduces the blast radius above without
+removing it. The backoff only begins to skip scrapes once it exceeds the 30 second poll interval,
+which takes six consecutive failures, so a newly hung agent still costs that VMI its full stats
+response on roughly the first five scrapes before settling to one attempt every two minutes. A
+hung agent therefore turns from a flat outage for that VMI into a periodic gap. Closing it
+entirely needs the non-blocking scrape path above.
+
+**What already holds.** `virt-handler` scrapes each VMI in its own goroutine, and the concurrency
+limit is per socket, so a hung agent on one VMI does not delay collection for other VMIs on the
+same node. The failure is contained to the VMI whose agent is hung.
+
+Freeze and thaw contention is a separate open question, tracked in the beta checklist below and
+not claimed here.
 
 ### 3. Recording Rules and Alerts Migration
 
@@ -652,7 +727,7 @@ install the new controller before upgrading to this release.
   agent at most once per time-to-live per VMI, so the dominant cost is the number of VMIs per node,
   not the polling rate. See
   [Guest Agent Command Cost and Safety](#guest-agent-command-cost-and-safety) for the per-command
-  justification, the known gaps in that bound, and the measurements planned before beta.
+  justification, the known gaps in that bound, and the measurements.
 
 ## Update/Rollback Compatibility
 
@@ -738,12 +813,21 @@ Refer to https://github.com/kubevirt/community/blob/main/design-proposals/featur
 - [ ] Legacy individual monitoring RPCs deprecated in documentation
 - [x] Guest agent collection: every requested category has a documented metric consumer, and
       categories without one are not requested
-- [ ] Guest agent collection: failures respect the per-command window, so no command can be
-      re-issued on every scrape
-- [ ] Guest agent collection: a bounded overall deadline per `GetVMStats` call, and no collection
-      against paused, non-running or migrating VMIs
+- [ ] Guest agent collection: `GetVMStats` never blocks on an agent round trip. Cached data is
+      served and refreshed single-flight in the background, so a hung agent cannot suppress
+      `domainStats` and `dirtyRate` for that VMI
+- [ ] Guest agent collection: failures stamp the cache under a shorter failure window with
+      backoff, so no command can be re-issued on every scrape
+      ([kubevirt/kubevirt#20367](https://github.com/kubevirt/kubevirt/pull/20367), open)
+- [ ] Guest agent collection: the request context is honoured between commands, so an abandoned
+      call stops instead of running to completion
+- [ ] Guest agent collection: no collection against paused, non-running or migrating VMIs
 - [x] Measurements published for every requested category, covering the healthy guest, the
-      unresponsive agent, and freeze and thaw contention
+      guest that rejects a command, and the guest with no agent connected
+- [ ] Measurements for a connected but unresponsive agent, covering the cost of the five second
+      libvirt timeout per command against the five second gRPC client budget
+- [ ] Measurements showing guest agent collection does not contend with `fsfreeze`/thaw or
+      migration
 
 ### GA
 
