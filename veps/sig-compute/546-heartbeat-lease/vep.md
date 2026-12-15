@@ -133,7 +133,7 @@ One Lease per node, in the install namespace virt-handler already resolved at st
 
 | Field | Value |
 | --- | --- |
-| name | `kubevirt-heartbeat-<node>`, or a hashed form when that name exceeds 253 characters |
+| name | `kubevirt-heartbeat-<node>`. When that is longer than 253 characters, `kubevirt-hb-` plus a generated suffix |
 | labels | `app.kubernetes.io/component=virt-handler-heartbeat` |
 | annotations | `kubevirt.io/node` = node name. Set on every renew. Not changeable after create |
 | holderIdentity | node name |
@@ -142,7 +142,7 @@ One Lease per node, in the install namespace virt-handler already resolved at st
 
 Renewal is one JSON merge patch. CREATE on 404. No GET on the steady path, and not `leaderelection.LeaderElector`: that helper owns a 2 second retry loop and GETs on every renew. There is nothing to elect.
 
-Do not delete the Lease on shutdown. A missing Lease means healthy, because that is how an old virt-handler looks. Shutdown patches `schedulable=false` and stops renewing. A crash leaves the object until it goes stale. The node controller deletes `kubevirt-heartbeat-<node>` when the Node is deleted, and no other Lease.
+Do not delete the Lease on shutdown. A missing Lease means healthy, because that is how an old virt-handler looks. Shutdown patches `schedulable=false` and stops renewing. A crash leaves the object until it goes stale. The node controller deletes that node's heartbeat Lease when the Node is deleted: `kubevirt-heartbeat-<node>` when the name fits, and any `kubevirt-hb-` Lease whose `kubevirt.io/node` is that node. A Lease annotated for a different node is left alone. No other Lease is deleted.
 
 Staleness is `now > renewTime + 5 minutes`, using the controller's own constant. A nil `renewTime` is stale. Expiry emits no watch event, so the controller keeps the one-minute requeue.
 
@@ -157,6 +157,8 @@ The node controller writes `schedulable=false` only when the node is stale and t
 virt-controller does not watch Leases today. Construct the install-namespace Lease informer in `initCommon`, before leadership, and wait for it to sync. An informer built after `onStartedLeading` starts the factory never syncs. The cache key is `namespace/name`. Until that sync finishes, a missing Lease is unknown. Do not mark the node from it.
 
 Do not enqueue the node workqueue from Lease renewals. That would add about 10 reconciles per second at 1000 nodes, and it would not detect a dead handler any sooner. Expiry has no watch event either. The one-minute requeue covers both.
+
+The controller matches a Lease to a node with `kubevirt.io/node`. A Lease whose annotation names a different node does not count, even when the object name looks like this node's.
 
 With heartbeat leases, a node is healthy when any signal that is present is fresh. It is unresponsive only when every signal that is present is stale.
 
@@ -194,16 +196,16 @@ virt-operator already ignores heartbeat Leases and this suppression Lease. Its L
 
 ### RBAC
 
-virt-controller already has lease verbs in the install namespace. virt-handler's Role gains `get`, `create`, and `patch` on `coordination.k8s.io/leases`, and not `delete`. The Role cannot name one Lease at generate time, so virt-operator installs a ValidatingAdmissionPolicy next to the handler node policy. `failurePolicy: Fail`. Do not enable the gate where that policy is not installed. Do not reuse the node policy. It matches Nodes.
+virt-controller already has lease verbs in the install namespace. virt-handler's Role gains `get`, `list`, `create`, and `patch` on `coordination.k8s.io/leases`, and not `delete`. `list` is how a restarted virt-handler finds the `kubevirt-hb-` Lease it already created. The steady-state renew is still one patch. The Role cannot name one Lease at generate time, so virt-operator installs a ValidatingAdmissionPolicy next to the handler node policy. `failurePolicy: Fail`. Do not enable the gate where that policy is not installed. Do not reuse the node policy. It matches Nodes.
 
 The policy applies to the virt-handler ServiceAccount only. virt-controller and every other account skip it, so virt-controller can still write the suppression Lease. virt-handler may create or update a Lease only when all of these hold:
 
-- The name starts with `kubevirt-heartbeat-`, and the label is `app.kubernetes.io/component=virt-handler-heartbeat`.
+- The name starts with `kubevirt-heartbeat-` or `kubevirt-hb-`, and the label is `app.kubernetes.io/component=virt-handler-heartbeat`. `kubevirt-hb-` is not a prefix of `kubevirt-heartbeat-`, so the two forms cannot be the same object.
 - Annotation `kubevirt.io/node` equals `authentication.kubernetes.io/node-name`. A request with no node identity is denied. The renewal patch sets this annotation on every write, and an update cannot change it.
-- The object name is `kubevirt-heartbeat-` plus that node name. virt-controller looks the Lease up by name. The annotation alone is not enough: a short node could write another node's object and set the annotation to itself.
-- When `kubevirt-heartbeat-` plus the node name is longer than 253 characters, the hashed form is allowed. The name starts with the prefix, and its length is the prefix plus 64 hex characters. CEL cannot compute the hash, so the hash itself is not checked. A short node cannot write a hashed name. Two nodes whose names do not fit can still write each other's hash.
+- When `kubevirt-heartbeat-` plus the node name fits in 253 characters, that is the only name this node may write. Another node cannot create it.
+- When that name does not fit, the object name must start with `kubevirt-hb-`, and the API server adds the rest of the name. A node whose name fits cannot use that form. virt-handler creates one such Lease and renews the same object after that. virt-controller finds it by `kubevirt.io/node`, which only that node can set. There is no shared computed name, so one long node name cannot take another node's Lease.
 
-The suppression Lease does not match the prefix, so virt-handler cannot write it.
+The suppression Lease does not match either prefix, so virt-handler cannot write it.
 
 ### Mediated devices
 
@@ -285,6 +287,8 @@ spec:
   renewTime: "2026-11-29T00:01:36.000000Z"
 ```
 
+A node name that does not fit uses a different object name: `kubevirt-hb-` plus a generated suffix. `kubevirt.io/node` is still that node. The object above is the name that fits.
+
 A label change is still a Node patch. The patch carries the labels virt-handler owns, and it is sent only when one of them differs:
 
 ```json
@@ -345,7 +349,7 @@ The filled measurement table is not a fourth code PR.
 - [ ] The current flow, without leases, is the annotation heartbeat.
 - [ ] With heartbeat leases, renew the install-namespace Lease on the existing ticker and patch Node labels only when they change.
 - [ ] Fresh Lease or fresh annotation means alive. Missing both, after sync, stays healthy. An unparsable annotation counts as stale only when leases are in use.
-- [ ] Handler RBAC and the admission policy are installed by virt-operator. The policy binds `kubevirt.io/node` and the object name to the authenticated node. The existing virt-operator Lease filter still allowlists only `virt-synchronization-controller` and ignores renewals.
+- [ ] Handler RBAC and the admission policy are installed by virt-operator. The policy binds `kubevirt.io/node` and the object name to the authenticated node. A name that does not fit uses the `kubevirt-hb-` prefix. The existing virt-operator Lease filter still allowlists only `virt-synchronization-controller` and ignores renewals.
 - [ ] The three counters above are present. The before/after table is not required yet.
 
 ### Beta
