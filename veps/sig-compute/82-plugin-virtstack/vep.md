@@ -22,13 +22,13 @@ At present KubeVirt can only be used to create and manage virtual machines (VMs)
 
 Therefore, to maximize the adoption of alternative virtualization stacks within KubeVirt, the most preferable design is to decouple it entirely from the underlying virtualization stack (virt-stack) components - and make the virt-stack pluggable. Core KubeVirt would provide the orchestration-related functionalities and offload virtualization-related functionalities to the plugin.
 
-This VEP builds on the Hypervisor Generalization VEP ([#98](https://github.com/kubevirt/enhancements/pull/98)) and continues the discussion carried out in [VEP #83](https://github.com/kubevirt/enhancements/pull/83).
+This VEP builds on the Hypervisor Generalization VEP ([#97](https://github.com/kubevirt/enhancements/issues/97)) and continues the discussion carried out in an earlier PR for this VEP: [VEP-PR 83](https://github.com/kubevirt/enhancements/pull/83).
 
 ## Motivation
 
 There are multiple reasons to decouple KubeVirt from the underlying virtualization stack components, and **not mandate** the use of Libvirt as an intermediate layer between KubeVirt and the virt-stack.
 
-- **Customer scenarios require different virtualization stack components**: Given the increasing number of virtualization stack components available today, different customers of KubeVirt would require specific components to cater to their unique needs. Decoupling KubeVirt from Libvirt/QEMU would allow them to use their preferred virtualization stack components. The existence of projects such as [kubeswift](https://github.com/kubeswift-io/kubeswift/) and [virtink](https://github.com/smartxworks/virtink) demonstrate that VMs on alternate virt-stacks are desirable in a K8s environment.
+- **Minimal VMMs enable higher VM density and faster boot times**: For workloads where the Libvirt/QEMU footprint limits VM density or boot time, minimal VMMs such as Cloud Hypervisor and Firecracker offer lightweight alternatives. Decoupling KubeVirt from Libvirt/QEMU would allow these workloads to use a smaller virtualization stack optimized for density and fast startup. Projects such as [kubeswift](https://github.com/kubeswift-io/kubeswift/) demonstrate demand for alternative virtualization stacks in Kubernetes.
 
 - **Maintaining multiple virtualization stacks in-tree is unmaintainable**: Implementing support for different virtualization stacks directly in the core KubeVirt repository would significantly increase code complexity, testing burden, and maintenance overhead. A plugin-based architecture allows each virtualization stack implementation to be developed and maintained independently, reducing the maintenance burden on the core KubeVirt project.
 
@@ -118,9 +118,9 @@ The proposed plugin-based virtualization stack architecture is intended for adva
 
 ## Proposed Design
 
-This VEP defines the top-level design direction for introducing a plugin-based virtualization stack model in KubeVirt. Because this effort requires a broad refactoring of tightly coupled areas in the KubeVirt codebase, it is not practical to capture all detailed design changes in a single document.
+This VEP defines the top-level design for introducing a plugin-based virtualization stack model in KubeVirt. Because this effort requires a broad refactoring of tightly coupled areas in the KubeVirt codebase, it is not practical to capture all detailed design changes in a single document.
 
-Therefore, this VEP serves as a tracking VEP for a set of smaller, focused VEPs. Each of those VEPs will propose and document the detailed design for one specific area of tight coupling in KubeVirt (for example, virt-launcher pod rendering, privileged operations against the VM, discovering node capabilities for label generation.).
+Therefore, this VEP captures the overall design, while delegating per-component designs to a set of smaller, focused VEPs. Each of those VEPs will propose and document the detailed design for one specific area of tight coupling in KubeVirt (for example, virt-launcher pod rendering, privileged operations against the VM, discovering node capabilities for label generation.).
 
 The intent is to keep this document focused on overall architecture and coordination, while delegating implementation-level design details to targeted follow-up VEPs.
 
@@ -132,8 +132,8 @@ This VEP defines the feature gate, the `VirtualizationStackPlugin` registration 
 
 | Child proposal | Owned design |
 | --- | --- |
-| [VEP 487: Pluggable virt-launcher Pod rendering in virt-controller](https://github.com/harshitgupta1337/kubevirt-enhancements/blob/13c93fe80ac2fa91451b4a78be8533136af69cd4/veps/sig-compute/487-virt-ctrl-plugin/vep.md) | Controller plugin API, rendering, pod assembly, validation, and component-specific failure handling. |
-| [VEP 515: Virt-Handler Runtime Plugin](https://github.com/harshitgupta1337/kubevirt-enhancements/blob/plugin-virt-handler/veps/sig-compute/515-virt-handler-runtime-plugin/vep.md) | Runtime hooks, node labeling and topology, device-plugin ownership, and handler-launcher integration, including migration. |
+| [VEP 487: Pluggable virt-launcher Pod rendering in virt-controller](https://github.com/kubevirt/enhancements/issues/487) | Controller plugin API, rendering, pod assembly, validation, and component-specific failure handling. |
+| [VEP 515: Virt-Handler Runtime Plugin](https://github.com/kubevirt/enhancements/issues/515) | Runtime hooks, node labeling and topology, device-plugin ownership, and handler-launcher integration, including migration. |
 
 ### Feature Gate
 
