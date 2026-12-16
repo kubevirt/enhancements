@@ -121,11 +121,19 @@ Register `HeartbeatLease` in `pkg/virt-config/featuregate/active.go` as Alpha, t
 
 With the gate disabled, including a downgrade that does not know the gate: today's annotation path. Leftover Leases are ignored.
 
-With heartbeat leases: renew the Lease on the same ticker. Keep writing `kubevirt.io/heartbeat` until the first renew in this process succeeds, so a missing RBAC permission cannot take a live node dark. After that, omit the annotation. Enable the gate only after virt-controller and virt-handler have both rolled onto this release.
+With heartbeat leases: renew the Lease on the same ticker. Keep writing `kubevirt.io/heartbeat` until the first renew in this process succeeds, so a missing RBAC permission cannot take a live node dark. After that, omit the annotation, except while a rollout is in progress, as described below. While the gate is off by default, enable it only after virt-controller and virt-handler have both rolled onto this release.
 
-On an upgrade, `updateKubeVirtSystem` finishes the virt-handler DaemonSet before it updates virt-controller. That is safe while the gate stays disabled. The new handler still writes the annotation, so the old controller can still read it. Do not enable the gate in that window. After the first renew, the new handler stops the annotation, and an old controller has no other signal.
+On an upgrade, `updateKubeVirtSystem` finishes the virt-handler DaemonSet before it updates virt-controller. While the gate stays disabled, the new handler still writes the annotation, so the old controller can still read it. Do not enable the gate in that window.
 
-`createOrRollBackSystem` is install and rollback. It starts virt-api, then updates virt-controller and virt-handler in the same pass, without waiting for virt-controller to finish. This change does not reorder either path. Before the gate is on by default, test this handler-first upgrade.
+Once the gate is on by default, nothing keeps it disabled through that roll. Each binary treats a Beta gate as enabled. The new virt-handler would stop the annotation after its first renew, while the virt-controller still running is the previous release and can only read the annotation. If that roll takes longer than 5 minutes, the node looks unresponsive.
+
+virt-handler closes that window. On every tick it keeps writing `kubevirt.io/heartbeat` until `Status.ObservedDeploymentID` equals `Status.TargetDeploymentID` and both are set. An empty observed id means the rollout state is unknown, so the annotation stays. The check runs every tick. A renew that succeeded before the handler saw the new target does not stick. The next tick writes the annotation again while the ids differ. `Status.Phase` stays Deployed across an upgrade. It is set to Deploying only when the phase is empty, so phase is not the signal.
+
+virt-handler already watches the KubeVirt CR. It reads the two status ids from that object. When they match, the new virt-controller is up and reading Leases, and the first-renew rule applies again. Every upgrade pays Node heartbeat patches until every Deployment and DaemonSet is ready. Steady state is unchanged.
+
+Reading Leases in the previous release would also cover this window. That informer would run even while the gate is disabled. A missing Lease stays healthy, so it is safe, and it is extra work on every cluster. This VEP uses the writer check instead. The informer stays behind the gate.
+
+`createOrRollBackSystem` is install and rollback. It starts virt-api, then updates virt-controller and virt-handler in the same pass, without waiting for virt-controller to finish. This change does not reorder either path. Before the gate is on by default, test this handler-first upgrade, including a roll that takes longer than 5 minutes.
 
 ### Lease
 
@@ -244,11 +252,14 @@ Three new series are worth keeping after the study. The rest are not.
 sequenceDiagram
   participant HH as virt-handler
   participant HC as virt-controller
-  Note over HH,HC: Upgrade. Heartbeat leases stay disabled. virt-handler rolls first
+  Note over HH,HC: Upgrade while heartbeat leases stay disabled. virt-handler rolls first
   HH->>HH: annotation heartbeat, unchanged
   Note over HH,HC: After both have rolled, enable HeartbeatLease
   HH->>HH: Lease renew, annotation until first success
   HH->>HH: then Lease only, Node only when a label changes
+  Note over HH,HC: Upgrade into the first release where the gate is on by default
+  HH->>HH: keep the annotation while the observed id is empty or differs from the target id
+  HH->>HH: once the ids match, omit the annotation after the first renew
   HC->>HC: stale only if every present signal is stale
   Note over HH,HC: Disable the gate before downgrading virt-controller
   HH->>HH: one annotation write, then today's ticker
@@ -256,7 +267,7 @@ sequenceDiagram
 ```
 
 - Alpha, off by default: the annotation is still written on the current flow, and until the first renew once heartbeat leases are enabled. The only in-tree reader is virt-controller. It keeps accepting a fresh annotation until GA.
-- Beta, on by default, still disable-able: handlers stop annotation writes unless `HeartbeatLease` is listed in `disabledFeatureGates`. The controller still accepts a fresh annotation. A functional lane keeps `disabledFeatureGates: ["HeartbeatLease"]` until GA deletes the annotation path. Fill the measurement table before this. `virt-operator` adds must not rise. Unresponsive transitions must not rise. Before default-on, test the handler-first upgrade so a new virt-handler does not stop the annotation while an old virt-controller is still the only reader.
+- Beta, on by default, still disable-able: handlers stop annotation writes unless `HeartbeatLease` is listed in `disabledFeatureGates`, and unless a rollout is still in progress. During an upgrade the handler keeps writing `kubevirt.io/heartbeat` until `Status.ObservedDeploymentID` equals `Status.TargetDeploymentID`. An empty observed id keeps the annotation. The controller still accepts a fresh annotation. A functional lane keeps `disabledFeatureGates: ["HeartbeatLease"]` until GA deletes the annotation path. Fill the measurement table before this. `virt-operator` adds must not rise. Unresponsive transitions must not rise. Before default-on, test the handler-first upgrade, including one that takes longer than 5 minutes, so a new virt-handler does not stop the annotation while an old virt-controller is still the only reader.
 - GA: move the gate to `inactive.go` as `State: GA`. Do not unregister it while a call site remains; an unknown name is off. Delete the annotation write path, the annotation read path, the dual-signal tally, and the suppression Lease.
 
 ## API Examples
@@ -317,7 +328,9 @@ At 1000 nodes the mean period is about 96 seconds, so about 10.4 writes per seco
 
 ## Update/Rollback Compatibility
 
-Leave heartbeat leases disabled through the upgrade. `updateKubeVirtSystem` rolls virt-handler to completion before virt-controller. Enable the gate only after both have rolled. A new handler that has already renewed would stop the annotation while an old controller still depends on it. Disable HeartbeatLease before downgrading virt-controller, and wait until `kubevirt.io/heartbeat` is fresh again. With the gate disabled, leftover Leases are ignored. `kubevirt.io/schedulable`, `kubevirt.io/cpumanager`, and `kubevirt.io/virt-handler-image-hash` are not renamed.
+While heartbeat leases are disabled, leave them disabled through the upgrade. `updateKubeVirtSystem` rolls virt-handler to completion before virt-controller. Enable the gate only after both have rolled. A new handler that has already renewed would stop the annotation while an old controller still depends on it.
+
+When the gate is on by default, virt-handler keeps writing `kubevirt.io/heartbeat` on every tick until `Status.ObservedDeploymentID` equals `Status.TargetDeploymentID` and both are set. An empty observed id keeps the annotation. The annotation stops only after the new virt-controller is up and reading Leases. Disable HeartbeatLease before downgrading virt-controller, and wait until `kubevirt.io/heartbeat` is fresh again. With the gate disabled, leftover Leases are ignored. `kubevirt.io/schedulable`, `kubevirt.io/cpumanager`, and `kubevirt.io/virt-handler-image-hash` are not renamed.
 
 ## Functional Testing Approach
 
@@ -356,12 +369,13 @@ The filled measurement table is not a fourth code PR.
 
 - [ ] The measurement table is filled. Node heartbeat patches dropped. Operator workqueue adds did not rise. No new unresponsive transitions.
 - [ ] On by default. `disabledFeatureGates: ["HeartbeatLease"]` returns to the annotation. That disabled lane stays through Beta.
+- [ ] On an upgrade, virt-handler keeps writing `kubevirt.io/heartbeat` until `Status.ObservedDeploymentID` equals `Status.TargetDeploymentID`. An empty observed id keeps the annotation. The handler-first roll has been tested, including one longer than 5 minutes.
 - [ ] A fresh annotation is still accepted.
 - [ ] Mediated-device refresh is no longer on the heartbeat tick. Its own loop stays on the one-minute period.
 
 #### On-By-Default Readiness
 
-Beta flips `State` from Alpha to Beta only after the table is reviewed, the gate has run for the Alpha release without a false unschedulable transition, disable-then-downgrade has been done once, and the handler-first upgrade has been tested. On that upgrade virt-handler finishes before virt-controller. The gate stays disabled until both have rolled, so the new handler is still writing the annotation while the old controller is the reader. After the switch back, annotations are fresh, the old controller ignores leftover Leases, and a failed suppression write does not start the current flow early.
+Beta flips `State` from Alpha to Beta only after the table is reviewed, the gate has run for the Alpha release without a false unschedulable transition, disable-then-downgrade has been done once, and the handler-first upgrade has been tested. On that upgrade virt-handler finishes before virt-controller. There is no step that keeps the gate disabled through the roll: each binary treats a Beta gate as enabled. The new handler keeps writing `kubevirt.io/heartbeat` until `Status.ObservedDeploymentID` equals `Status.TargetDeploymentID`, so the old controller still has the annotation while it is the only reader. An empty observed id keeps the annotation. After the ids match, a successful renew may omit the annotation. After the switch back, annotations are fresh, the old controller ignores leftover Leases, and a failed suppression write does not start the current flow early.
 
 ### GA
 
