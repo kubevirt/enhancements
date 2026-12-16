@@ -328,7 +328,8 @@ not mark the VMI's stats response unsuccessful, and it must not be re-executed o
 goroutine refreshes them, so a command that no caller requests is never executed, and a command that
 every caller requests still reaches the guest agent at most once per time-to-live per VMI. A client
 polling `GetVMStats` every second for `guestGetMemoryBlocks` triggers one agent call every 30
-minutes.
+minutes. A guest reboot does not recreate `virt-launcher`, so the caches are dropped on the
+libvirt reboot event rather than serving data from before the reboot for the rest of the window.
 
 This bound is a property of `virt-launcher`, not of the caller. It holds for any client holding a
 valid certificate for the `virt-handler` stats endpoint, including clients that are not the
@@ -505,21 +506,12 @@ This is the central safety claim of the design and it is confirmed. Request rate
 reach the guest.
 
 **Failures are not absorbed, and are not subject to the cache window.** Eight requests for
-`guest-get-devices` against a Linux guest produced eight agent round trips, where one is expected.
-
-The error returned is `virError(Code=113, ...)`, which is `VIR_ERR_AGENT_COMMAND_FAILED`,
-carrying the agent's own text "The command guest-get-devices has not been found". The
-implementation tests for `VIR_ERR_ARGUMENT_UNSUPPORTED`, `VIR_ERR_OPERATION_UNSUPPORTED` and
-`VIR_ERR_NO_SUPPORT`, which are codes 74, 84 and 3. The code it actually receives is 113, so
-the check can never match and the empty-success path is unreachable.
-
-[kubevirt/kubevirt#19632](https://github.com/kubevirt/kubevirt/pull/19632), now merged, fixes this
-by treating `VIR_ERR_AGENT_COMMAND_FAILED` as a rejection the cache should absorb, so a command the
-guest rejects records an empty result and is not re-issued until its window elapses. That closes
-the case measured here. It does not change the behaviour for errors the guest agent did not
-produce, such as `VIR_ERR_AGENT_UNRESPONSIVE` below, which are still surfaced and still leave the
-cache unstamped. The general form of that gap, and the fix for it, are covered under
-[An agent that hangs](#an-agent-that-hangs) below.
+`guest-get-devices` against a Linux guest produced eight agent round trips, where one is expected,
+because the guest's rejection was not recognised as one and so was never cached.
+[kubevirt/kubevirt#19632](https://github.com/kubevirt/kubevirt/pull/19632), now merged, records a
+rejected command as an empty result so it is not re-issued until its window elapses. Errors the
+guest agent did not produce, such as an unresponsive agent, are still surfaced and still leave the
+cache unstamped; see [An agent that hangs](#an-agent-that-hangs) below.
 
 **A missing guest agent is cheap.** When the
 agent channel is not connected libvirt does not wait out its five second timeout. It returns
