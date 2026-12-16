@@ -147,10 +147,13 @@ One Lease per node, in the install namespace virt-handler already resolved at st
 | holderIdentity | node name |
 | leaseDurationSeconds | 300, matching the 5 minute timeout |
 | renewTime | set on every successful renew |
+| owner | the Node, on create only. `controller` is true, `blockOwnerDeletion` is false |
 
 Renewal is one JSON merge patch. CREATE on 404. No GET on the steady path, and not `leaderelection.LeaderElector`: that helper owns a 2 second retry loop and GETs on every renew. There is nothing to elect.
 
 Do not delete the Lease on shutdown. A missing Lease means healthy, because that is how an old virt-handler looks. Shutdown patches `schedulable=false` and stops renewing. A crash leaves the object until it goes stale. The node controller deletes that node's heartbeat Lease when the Node is deleted: `kubevirt-heartbeat-<node>` when the name fits, and any `kubevirt-hb-` Lease whose `kubevirt.io/node` is that node. A Lease annotated for a different node is left alone. No other Lease is deleted.
+
+On create, the Lease names its Node as owner. `controller` is true and `blockOwnerDeletion` is false. Garbage collection then deletes the Lease when the Node is deleted, including while virt-controller is down. virt-handler sets the reference only on create, and only when that Node is already in its cache, so the UID is known. The renew patch does not include `ownerReferences`. Changing them on update needs `delete` on the Lease, and virt-handler does not have that verb. `blockOwnerDeletion` stays false, so the create does not edit the Node. If the Node is not cached yet, that tick does not create the Lease. The annotation stays, and the next tick tries again. Shutdown still does not delete the Lease. The node controller still deletes that node's heartbeat Lease. That covers a controller that is already running, and a Lease created before this reference existed.
 
 Staleness is `now > renewTime + 5 minutes`, using the controller's own constant. A nil `renewTime` is stale. Expiry emits no watch event, so the controller keeps the one-minute requeue.
 
@@ -159,6 +162,8 @@ Staleness is `now > renewTime + 5 minutes`, using the controller's own constant.
 virt-handler already watches only its own Node. Compare `kubevirt.io/schedulable`, `kubevirt.io/cpumanager`, and `kubevirt.io/virt-handler-image-hash` to that cache, and patch only when one of them differs. The patch carries the labels virt-handler owns. `Initialized()` can go back to false while the process stays up, and the CPU-manager file can change without a restart, so this is not a write-once. The image hash changes once per virt-handler upgrade.
 
 The node controller writes `schedulable=false` only when the node is stale and the label is still `true`. It never writes `true`. On the stale path it still fails orphaned VMIs.
+
+virt-controller keeps watching Nodes. The same informer feeds the node controller, evacuation, migration, the topology hinter, and the node topology updater. Heartbeat renewals do not go through that watch.
 
 ### Reading the Lease
 
@@ -170,7 +175,7 @@ The controller matches a Lease to a node with `kubevirt.io/node`. A Lease whose 
 
 With heartbeat leases, a node is healthy when any signal that is present is fresh. It is unresponsive only when every signal that is present is stale.
 
-Missing both stays healthy. Neither signal means virt-handler has not reported on that node. virt-handler is what sets `kubevirt.io/schedulable=true`, in the same patch as the annotation, so the scheduler has not placed VMIs there. A dead virt-handler does not look like this. It leaves the Lease behind, and a stale Lease marks the node even when the annotation is gone.
+Missing both stays healthy. The usual case is that virt-handler has not reported yet. It sets `kubevirt.io/schedulable=true` in the same patch as the annotation, so that label was never set. Something outside KubeVirt can also delete both after `schedulable=true` was already set. The controller cannot tell those cases apart, so it leaves the node alone. There is no metric for that. A dead virt-handler does not look like this. It leaves the Lease behind, and a stale Lease marks the node even when the annotation is gone.
 
 A value that is not a timestamp is a stale annotation when heartbeat leases are in use. A fresh Lease still means the node is alive. A stale Lease, or no Lease, marks the node. On the current flow, without leases, that bad value does not mark the node, and the controller keeps checking it every minute. On main today, the same bad value also drops the node off that check. This change puts it back on the check. It still does not mark the node unless heartbeat leases are in use.
 
@@ -324,7 +329,7 @@ Yes. The heartbeat is how virt-handler and the in-tree node controller agree tha
 
 ## Scalability
 
-At 1000 nodes the mean period is about 96 seconds, so about 10.4 writes per second. Today each write is a Node and wakes every Node watcher. With heartbeat leases, each write is a Lease and Node watchers are idle unless a label changes. `virt-controller-node` workqueue adds do not fall to zero: the one-minute requeue remains, about `N/60` per second. The drop is the old Node-watch rate, about 10 per second at 1000 nodes.
+At 1000 nodes the mean period is about 96 seconds, so about 10.4 writes per second. Today each write is a Node and wakes every Node watcher. With heartbeat leases, each write is a Lease. The scheduler, kube-controller-manager, and every other Node watcher stop waking on the timestamp. virt-controller still watches Nodes. Its memory goes up slightly, because the Lease informer is extra. The objects are small. Renewals do not enqueue the node workqueue. `virt-controller-node` workqueue adds do not fall to zero: the one-minute requeue remains, about `N/60` per second. The drop is the old Node-watch rate at the processes that watch Nodes and do not need the heartbeat, about 10 per second at 1000 nodes. It is not a win inside virt-controller itself.
 
 ## Update/Rollback Compatibility
 
@@ -345,7 +350,7 @@ Unit tests land with the behavior they prove. The default functional lane stays 
 
 1. **`observability: count virt-handler heartbeat and unresponsive transitions`.** The three counters above. No behavior change. This is the baseline. https://github.com/kubevirt/kubevirt/pull/20114
 2. **`virt-handler: refresh mediated devices on config and label changes`.** No gate. The scan leaves the heartbeat tick and keeps the same one-minute period on its own loop, sliding false. Independent of PR 1. Prefer merging PR 1 first so the patch counter shows this change separately from the Lease. https://github.com/kubevirt/kubevirt/pull/20115
-3. **`virt-handler: optional lease heartbeat`.** One PR, off by default, commits in order: register the gate; handler RBAC and the admission policy, including the authenticated-node binding; renew on the current ticker; patch labels only when they change; shutdown leaves the Lease in place; node controller dual signal, synced Lease informer, suppression deadline retried until it is stored; functional coverage. virt-operator already allowlists `virt-synchronization-controller` and ignores renewals. This PR does not change that watch. https://github.com/kubevirt/kubevirt/pull/20116
+3. **`virt-handler: optional lease heartbeat`.** One PR, off by default, commits in order: register the gate; handler RBAC and the admission policy, including the authenticated-node binding; renew on the current ticker; patch labels only when they change; shutdown leaves the Lease in place; node controller dual signal, synced Lease informer, suppression deadline retried until it is stored; functional coverage. virt-operator already allowlists `virt-synchronization-controller` and ignores renewals. This PR does not change that watch. Create sets the Node as owner. While the rollout ids differ, the annotation stays. https://github.com/kubevirt/kubevirt/pull/20116
 
 The filled measurement table is not a fourth code PR.
 
