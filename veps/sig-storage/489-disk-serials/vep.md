@@ -101,7 +101,6 @@ already present with an empty `serial` remain empty. This preserves the
 guest-visible identity that QEMU/libvirt currently provides for existing SATA
 and SCSI disks, and avoids changing their spec or requiring a restart during
 upgrade.
-
 - VM create and update via the VM mutating webhook
   (`pkg/virt-api/webhooks/mutating-webhook/mutators/vm-mutator.go`): assign on
   create and only for disks newly added by an update.
@@ -112,6 +111,19 @@ upgrade.
 - Hotplug paths that add a disk: declarative hotplug volumes on the VM,
   `VirtualMachineInstance` volume add APIs, and `virtctl addvolume` (including
   when `--serial` is omitted)
+
+
+**Exceptions:** automatic serial assignment should be bypassed if it is expected
+that the newly created VM will be inheriting existing data (including disk serials) from a source VM.
+These cases include cloning and restoring to a new VM or performing a Decentralized Live Migration
+where a VM is migrated to a new receiver VM in a separate cluster or namespace. For the same reasons
+outlined above, empty disk serials copied over from a pre-existing source VM will *not* prompt a new
+serial generation in the target VM.
+
+The following signals will be used to determine if the mutator will skip generating new serials for a given VM.
+
+- **Restore / clone to a new VM**: target VM will contain `restore.kubevirt.io/lastRestoreUID` annotation
+- **Decentralized Live Migration**: target VM will be created with `spec.runStrategy: WaitAsReceiver`
 
 For any newly introduced emulated disk without a user-specified `serial`, a
 deterministic serial is generated from the VM/VMI namespace, name, and volume
@@ -442,51 +454,33 @@ The behaviour intentionally differs between disk types:
 
 ### Decentralized live migration
 
-During a decentralized live migration, a new target VM can be created in a different
-namespace and can potentially have different volume names. This poses an issue since
-auto-generated serials are derived from `namespace/vmName:volumeName`. If the disk
-`serial` field is left empty on the target VM, the mutator will generate and assign a
-new serial which will not match what was previously defined on the source VM.
+Disk serials from the source VM (whether populated or empty) will be 
+copied onto the target VM. When the target VM receiver is created with
+`spec.runStrategy: WaitAsReceiver`, mutator will intentionally skip
+generating new serials.
 
-Because of this, we need to ensure that when creating the new receiver VM,
-all disk serials are copied over from the source VM to maintain this cohesion.
-Without this copy, new serials will be generated on the new target VM spec which will
-differ from what the running guest sees. On future VM restarts, the guest would rebuild
-the disk serial mappings such as `/dev/disk/by-id/` which could potentially have negative 
-impacts on workloads that might depend on the previous serial defined pre-migration.
+LUN passthrough disks have no emulated `serial` to copy;
+`VolumeStatus.Serial` is filled from the host device after attach.
 
-Hotplugged volumes will follow this same approach, any defined serials will be copied to
-the new VM after a decentralized live migration. However, it is important to note that if a
-hotplugged disk was assigned an auto generated serial derived from the source VM, if the
-disk was ever unplugged and re-hotplugged (without providing an explicit serial),
-it would be assigned a new generated serial based on the new VM's spec
-which would not match it's previously assigned serial from the source VM.
+Since target VM name and/or namespace differs from the source, serials
+that are copied over will no longer match `hash(namespace/targetName:volumeName)`.
 
-LUN passthrough disks are unchanged by this since there is no emulated
-`serial` to copy, and `VolumeStatus.Serial` continues to reflect the
-guest-visible physical device serial after attach on the destination.
+### Snapshot, restore and VM clone
 
-### Snapshot, Restore and VM clone
+When restoring to a new VM, serials from source VM are already carried over 
+to the target since the resulting VM is a spec copy of the source.
 
-The values defined in  `disks[].serial` (auto-generated or user defined) are directly tied to the guest’s
-stable device identity. Snapshot, restore and VM clone both produce a target whose **disk contents**
-still expect those identifiers, so serials must be **preserved**, not
-cleared or re-hashed for the target name.
+If the source VM contains empty disk serials, the restore target VM will
+receive these and not generate new serials during VM creation since mutator
+is configured to skip on VMs containing `restore.kubevirt.io/lastRestoreUID`.
+In-place restores are unaffected since it is considered a VM update and new serials
+are only generated on initial create.
 
-**VirtualMachineRestore** (in-place or to a new VM name) already deep-copies
-the snapshotted VM spec, including `disks[].serial`. That behaviour is
-correct: restoring a guest that was installed or configured against serial
-`X` must keep presenting `X`. The mutator must not overwrite those
-copied values. If the restore target has a different VM name than the
-snapshot source, the preserved serials may no longer match
-`hash(namespace/targetName:volumeName)`.
+If the target VM name differs from the source, preserved non-empty serials
+may no longer match `hash(namespace/targetName:volumeName)`.
 
-**VirtualMachineClone** likewise copies the source template (via the
-snapshot/restore path). Disk serials stay on the clone. This differs from
-**SMBIOS / firmware serial**, which clone clears by default
-(`NewSMBiosSerial`) so the clone gets a new machine identity. Disk serials
-must not follow that pattern: wiping them would change guest-visible disk
-IDs while the cloned filesystems still reference the old `by-id` names.
+Disk serials are **not** cleared on clone the way **SMBIOS / firmware
+serial** is (`NewSMBiosSerial`).
 
 LUN passthrough disks have no emulated `serial` to copy; after restore/clone,
 `VolumeStatus.serial` is filled from the attached host device as usual.
@@ -532,10 +526,14 @@ LUN passthrough disks have no emulated `serial` to copy; after restore/clone,
   admits (grandfathered).
 - Verify that after a decentralized live migration, the newly created VM retains
   `disks[].serial` values from the source VM.
+- Verify that pre-existing VMs (without `disks[].serial` set) retain empty serials
+  in new target VM after a decentralized live migration.
 - Snapshot restore (in-place and to a new VM name): verify `disks[].serial`
   values from the snapshot are preserved and not rewritten by admission.
 - VM clone: verify target retains source `disks[].serial` values (unlike
   firmware/SMBIOS serial, which clone clears by default).
+- Verify that pre-existing VMs (without `disks[].serial` set) retain empty serials
+  in new target VM after restoring to a new VM.
 
 ## Implementation History
 
@@ -551,7 +549,7 @@ TBD
       serial (accounting for possible truncation for virtio/SATA)
 - [ ] `VolumeStatus.Serial` populated for LUN passthrough disks from host
       guest-visible SCSI serial after attach (host-only; permanent and
-      hotplugged), including dm/multipath → SCSI resolution
+      hotplugged), including dm/multipath
 - [ ] Admission **warning** (non-blocking) for `serial` on LUN disks
       (VM/VMI and hotplug add paths)
 - [ ] Unit and functional tests for assignment, status, hotplug, LUN warn,
