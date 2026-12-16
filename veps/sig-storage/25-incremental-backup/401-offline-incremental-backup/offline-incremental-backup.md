@@ -5,7 +5,7 @@
 ### Target releases
 
 - This VEP targets alpha for version: v1.10
-- This VEP targets beta for version: TBD
+- This VEP targets beta for version: v1.11
 - This VEP targets GA for version: TBD
 
 ### Release Signoff Checklist
@@ -222,7 +222,7 @@ On upgrade, offline backup becomes available behind a feature gate. On rollback,
 - Stale bitmap pruning in the export pod.
 - Feature gate: `OfflineIncrementalBackup` (disabled by default). Requires `IncrementalBackup` from VEP #25.
 
-### Beta (TBD)
+### Beta (v1.11)
 
 - Feature gate enabled by default.
 - No data corruption incidents reported during Alpha.
