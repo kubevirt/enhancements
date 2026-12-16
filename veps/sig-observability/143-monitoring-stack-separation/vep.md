@@ -482,7 +482,8 @@ warm figures below.
 | `guest-get-fsinfo` | 4.977 | 0.002 | 554 |
 | `guest-network-get-interfaces` | 4.828 | 0.002 | 686 |
 | `guest-get-users` | 4.583 | 0.002 | 13 |
-| `guest-get-devices` | 4.683 | **4.104** | 0 (expected fail) |
+| `guest-get-devices`, rejected | 4.683 | 4.104 | 0 |
+| **`guest-get-devices`, on Windows** | **not measured** | **not measured** | **not measured** |
 | `domainStats` | 13.254 | 0.130 | 12 |
 | `dirtyRate` | 1205.319 | 0.055 | 0 |
 
@@ -602,6 +603,35 @@ same node. The failure is contained to the VMI whose agent is hung.
 
 Freeze and thaw contention is a separate open question, tracked in the beta checklist below and
 not claimed here.
+
+#### Skipping VMIs that should not be asked
+
+A VMI that is paused, not running, migrating or frozen either cannot answer an agent command or
+should not be disturbed by one. On a paused domain the guest is not scheduled, so the call waits
+out the full five second libvirt timeout.
+
+Both layers skip. The controller drops the ineligible categories when it builds the request,
+reading `status.phase`, the `Paused` condition, `status.migrationState` and
+`status.fsFreezeStatus` from its informer. `virt-launcher` also refuses an agent command when the
+libvirt domain is not running, because a gate that lives only in the controller protects only the
+controller. Migration and freeze state stay controller-side, since `GetVMStats` carries no VMI.
+
+The skip applies to the agent commands, not to `domainStats`:
+
+| Category | Paused or not running | Migrating | Guest filesystem frozen |
+|---|---|---|---|
+| `domainStats` | collected | collected | collected |
+| `dirtyRate` | skipped | skipped | collected |
+| Guest agent commands | skipped | skipped | skipped |
+
+`domainStats` never touches the agent and succeeds on a paused domain; suppressing it would blank
+CPU, memory, network and block metrics for a paused or migrating VM. `dirtyRate` follows the rule
+`virt-handler` already applies in `filterDirtyRateEligible`. Skipping agent commands during
+migration is conservative rather than measured, pending the contention measurements.
+
+Eligibility is decided when the request is built, so a command issued just before a freeze or a
+migration begins is still in flight during it. The contention measurements must therefore start a
+freeze, a thaw and a migration while commands are in flight.
 
 ### 3. Recording Rules and Alerts Migration
 
@@ -821,13 +851,16 @@ Refer to https://github.com/kubevirt/community/blob/main/design-proposals/featur
       ([kubevirt/kubevirt#20367](https://github.com/kubevirt/kubevirt/pull/20367), open)
 - [ ] Guest agent collection: the request context is honoured between commands, so an abandoned
       call stops instead of running to completion
-- [ ] Guest agent collection: no collection against paused, non-running or migrating VMIs
-- [x] Measurements published for every requested category, covering the healthy guest, the
+- [ ] Guest agent collection: no agent command against a paused, non-running, migrating or
+      frozen VMI, enforced in `virt-launcher` for domain state and in the controller for
+      migration and freeze state
+- [ ] Measurements published for every requested category, covering the healthy guest, the
       guest that rejects a command, and the guest with no agent connected
 - [ ] Measurements for a connected but unresponsive agent, covering the cost of the five second
       libvirt timeout per command against the five second gRPC client budget
-- [ ] Measurements showing guest agent collection does not contend with `fsfreeze`/thaw or
-      migration
+- [ ] Measurements showing guest agent collection does not increase `fsfreeze`/thaw or migration
+      duration by more than 10%, and causes no failed or aborted migrations
+- [ ] Tests covering freeze, thaw and migration initiated while agent commands are in flight
 
 ### GA
 
