@@ -327,7 +327,7 @@ not mark the VMI's stats response unsuccessful, and it must not be re-executed o
 `virt-launcher` holds one time-defined cache per agent command. The caches are lazy: no background
 goroutine refreshes them, so a command that no caller requests is never executed, and a command that
 every caller requests still reaches the guest agent at most once per time-to-live per VMI. A client
-polling `GetVMStats` every second for `guestGetMemoryBlocks` triggers one agent call every 30
+polling `GetVMStats` every second for `guestGetFsInfo` triggers one agent call every five
 minutes. A guest reboot does not recreate `virt-launcher`, so the caches are dropped on the
 libvirt reboot event rather than serving data from before the reboot for the rest of the window.
 
@@ -398,8 +398,9 @@ of which can only remove categories. A category survives to the wire only if eve
    cannot answer it.
 5. **Guest agent version.** `guest-get-devices` is requested only when the reported agent version
    is 5.2 or newer, parsed from the version string the stats response carries. When the version is
-   not yet known the controller requests a category that will cause the next response to report it,
-   rather than probing with the command itself. An agent older than 5.2 is never asked.
+   not yet known the controller requests `guest-get-host-name`, the cheapest guest command, so the
+   next response carries the version, rather than probing with `guest-get-devices` itself. An agent
+   older than 5.2 is never asked.
 
 Collection runs on a 30 second interval, at most 10 nodes concurrently, with a 30 second timeout
 per node. Requests for all VMIs on a node are batched into one call to that node's `virt-handler`.
@@ -585,9 +586,10 @@ the length of its full window, and a persistent one is not retried on every scra
 It bounds the rate, not the cost of a single call, so it reduces the blast radius above without
 removing it. The backoff only begins to skip scrapes once it exceeds the 30 second poll interval,
 which takes six consecutive failures, so a newly hung agent still costs that VMI its full stats
-response on roughly the first five scrapes before settling to one attempt every two minutes. A
-hung agent therefore turns from a flat outage for that VMI into a periodic gap. Closing it
-entirely needs the non-blocking scrape path above.
+response on roughly the first five scrapes before settling to one attempt per cap: five minutes
+for the four commands on a five minute window, two minutes for `guest-get-users`. A hung agent
+therefore turns from a flat outage for that VMI into a periodic gap. Closing it entirely needs
+the non-blocking scrape path above.
 
 **What already holds.** `virt-handler` scrapes each VMI in its own goroutine, and the concurrency
 limit is per socket, so a hung agent on one VMI does not delay collection for other VMIs on the
