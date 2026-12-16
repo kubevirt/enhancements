@@ -5,7 +5,7 @@
 ### Target releases
 
 - This VEP targets alpha for version: v1.9, v1.10
-- This VEP targets beta for version:
+- This VEP targets beta for version: v1.11
 - This VEP targets GA for version:
 
 ## Release Signoff Checklist
@@ -15,7 +15,7 @@ Items marked with (R) are required *prior to targeting a milestone / release*.
 - [x] (R) Enhancement issue created, which links to VEP dir
   in [kubevirt/enhancements] (not the initial VEP PR)
 - [x] (R) Target version is explicitly mentioned and approved
-- [ ] (R) Graduation criteria filled
+- [x] (R) Graduation criteria filled
 
 ## Overview
 
@@ -26,16 +26,20 @@ distributable artifact, and it does not support `VirtualMachineTemplate`
 This proposal defines two OCI artifact formats -
 `application/vnd.kubevirt.virtualmachine.v1` for `VirtualMachines` and
 `application/vnd.kubevirt.virtualmachinetemplate.v1` for
-`VirtualMachineTemplates` - and extends `VirtualMachineExport` with an OCI
-layout streaming endpoint. No new CRDs or controllers outside of
-`kubevirt/kubevirt` are required.
+`VirtualMachineTemplates` - and extends `VirtualMachineExport` with
+`spec.format: OCI`. An export in this format serves the artifact through a
+read-only OCI registry endpoint on the export server, and as an OCI image
+layout archive from `/export.oci.tar`.
 
-The artifacts can be downloaded as
-[OCI image layout](https://github.com/opencontainers/image-spec/releases/tag/v1.1.1)
-archives for local handling with standard tools (oras, skopeo, podman,
-crane), and then pushed to an OCI-compliant registry for distribution across
-clusters. Direct registry push from the export pod may be added in a future
-version.
+Registry clients (skopeo, oras, podman, crane, CDI registry import) pull the
+artifact directly from the endpoint, so it can be copied to any OCI-compliant
+registry or imported into another cluster without an intermediate download.
+
+Pushing an artifact to a registry is done by a separate controller in
+[kubevirt/virt-registry-export](https://github.com/kubevirt/virt-registry-export).
+Its `VirtualMachineRegistryExport` resource creates a `VirtualMachineExport`
+and orchestrates a Pod that copies the served artifact to the target
+registry. `VirtualMachineExport` itself never holds registry credentials.
 
 ## Motivation
 
@@ -59,10 +63,9 @@ By packaging VMs and VM templates as OCI artifacts, we get:
 
 * Define an OCI artifact format for `VirtualMachine` that stores the
   resource definition in the config blob and disk images as individual layers
-* Extend the export server with an `/export.oci.tar` endpoint that streams
-  OCI image layout archives
 * Use an OCI Image Index as the top-level object to support
   multi-architecture VMs from the start
+* Serve the artifact from the export server
 * Extend `virtctl vmexport` with `--format=oci`
 
 ### Phase 2 - `VirtualMachineTemplate` export
@@ -71,10 +74,20 @@ By packaging VMs and VM templates as OCI artifacts, we get:
 * Extend `VirtualMachineExport` to accept `VirtualMachineTemplate` as a
   source kind, with the export controller resolving template volume sources
 
+### Phase 3 - Beta
+
+* Select the export format with `spec.format: Volumes | OCI` so that only OCI
+  exports compute OCI digests
+* Serve the artifact through a read-only OCI Distribution API, authenticated
+  with the export token
+* Push exports to an OCI registry with the `VirtualMachineRegistryExport`
+  resource of a separate controller
+
 ## Non Goals
 
-* Direct registry push from the export pod (deferred to a future version)
-* Import of OCI artifacts into the cluster (deferred to a follow-up design)
+* Registry push or registry credentials in `VirtualMachineExport`
+* Proxy configuration for the registry push egress
+* Import of OCI artifacts into the cluster (covered by VEP #395)
 * Support for multi-VM appliances (single VM or template per artifact)
 * Guest-level operations such as sysprep or sealing during export
 * Live export of running VMs
@@ -84,10 +97,14 @@ By packaging VMs and VM templates as OCI artifacts, we get:
 
 * As a VM owner, I want to export my `VirtualMachine` including all its
   disks to an OCI artifact so I can migrate it to another cluster.
-* As a VM owner, I want to push my VM to an OCI registry so another cluster
+* As a VM owner, I want to pull the exported artifact straight from the
+  export endpoint with skopeo, oras or CDI registry import (export token as
+  password), without an intermediate registry.
+* As a VM or template owner, I want to push my export to a private OCI
+  registry that requires credentials and uses a custom CA, so another cluster
   can pull and import it.
-* As a VM template owner, I want to push a `VirtualMachineTemplate` to an
-  OCI registry so I can share it across clusters.
+* As a VM owner, I want to download the raw disk images of my VM as soon as
+  the export server is up, without waiting for the OCI digest computation.
 * As a VM template owner, I want to download a template as a file so I can
   transfer it to an air-gapped cluster.
 * As a VM template owner, I want template parameters preserved in the
@@ -97,15 +114,18 @@ By packaging VMs and VM templates as OCI artifacts, we get:
 ## Repos
 
 * [kubevirt/kubevirt](https://github.com/kubevirt/kubevirt)
+* [kubevirt/virt-registry-export](https://github.com/kubevirt/virt-registry-export)
+  (new)
 
 ## Design
 
 ### Feature Gate
 
-The OCI export functionality is gated behind a new `OCIExport` feature gate
-in the `KubeVirt` CR. When disabled, the export server returns 404 for
-`/export.oci.tar` requests and `VirtualMachineExport` rejects
-`VirtualMachineTemplate` as a source kind.
+The OCI export functionality is gated behind the `OCIExport` feature gate
+in the `KubeVirt` CR. The gate is Alpha in v1.9 and v1.10 and Beta in v1.11.
+When disabled, `VirtualMachineExport` rejects `spec.format: OCI` and
+`VirtualMachineTemplate` as a source kind, and the export server does not
+serve the registry endpoint or `/export.oci.tar`.
 
 ### OCI Artifact Format Specification
 
@@ -260,14 +280,113 @@ The descriptor `size` field is the compressed blob size, so
 `io.kubevirt.disk.size` is what an importer needs to size the target PVC
 without decompressing the layer first.
 
+### Export Format
+
+`VirtualMachineExport` gets a `spec.format` field in both
+`export.kubevirt.io/v1` and `export.kubevirt.io/v1beta1`:
+
+```go
+// +kubebuilder:validation:Enum=Volumes;OCI
+type VirtualMachineExportFormat string
+
+const (
+    VirtualMachineExportFormatVolumes VirtualMachineExportFormat = "Volumes"
+    VirtualMachineExportFormatOCI     VirtualMachineExportFormat = "OCI"
+)
+
+// +kubebuilder:validation:XValidation:rule="self.source.kind != 'VirtualMachineTemplate' || self.format == 'OCI'",message="a VirtualMachineTemplate source requires format OCI"
+// +kubebuilder:validation:XValidation:rule="self.format != 'OCI' || self.source.kind in ['VirtualMachine', 'VirtualMachineSnapshot', 'VirtualMachineTemplate']",message="format OCI requires a VirtualMachine, VirtualMachineSnapshot or VirtualMachineTemplate source"
+type VirtualMachineExportSpec struct {
+    // ... existing fields
+
+    // Format selects what the export serves. Defaults to Volumes.
+    // +kubebuilder:default=Volumes
+    // +optional
+    Format VirtualMachineExportFormat `json:"format,omitempty"`
+}
+```
+
+The rules are CEL rules in the CRD schema; only the `OCIExport` feature gate
+check is done in the admission webhook.
+
+| Format    | Serves                                                     | Source kinds                                   |
+|-----------|------------------------------------------------------------|------------------------------------------------|
+| `Volumes` | Per-volume raw/gzip downloads and manifests (unchanged)    | `VirtualMachine`, `VirtualMachineSnapshot`, `PersistentVolumeClaim` |
+| `OCI`     | The OCI artifact as a registry endpoint and a TAR archive  | `VirtualMachine`, `VirtualMachineSnapshot`, `VirtualMachineTemplate` |
+
+`Ready` has a single meaning for both formats: the export is servable. For
+`OCI` it becomes `True` once the OCI descriptors are computed and the
+registry endpoint answers.
+
+### OCI Descriptor Computation
+
+The manifest can only be served once every blob digest and size is known, and
+the digest of a compressed disk is only known after compressing it. For `format:
+OCI` the exporter pod therefore runs an init container that computes all
+descriptors, and the export server serves blobs on demand afterwards.
+
+**Init container (runs once per pod start):**
+
+1. Generate the config blob (VM or template JSON), compute its digest/size
+2. Stat each disk file to determine its size
+3. Read each disk file sequentially, compressing with zstd, and compute the
+   SHA-256 digest of the output (only a running hash state is needed, no
+   scratch space)
+4. Write the config blob, the manifest and the index JSON with all digests
+   and sizes to a shared `emptyDir` volume
+
+**Export server (runs for each blob request):**
+
+5. Serve the index, manifest and config blobs from the `emptyDir`
+6. Re-read the requested disk file from the mounted PVC, compress it with
+   zstd and stream it as the blob
+
+Zstd compression must be deterministic so that the init container and the
+export server produce byte-identical output. This is achieved by using a fixed
+compression level and the same `zstd.Encoder` configuration in both.
+
+`Volumes` exports have no init container and compute nothing. A failure of the
+init container is reported in its termination message. The export controller
+already observes the exporter pod and sets `Ready` to `False` with reason
+`DigestsFailed` and the message. When the exporter pod is recreated, for
+example on certificate rotation, the init container runs again and `Ready`
+returns to `False` until it finishes.
+
+### OCI Registry Endpoint (export server)
+
+The export server serves a read-only subset of the
+[OCI Distribution API](https://github.com/opencontainers/distribution-spec)
+for `format: OCI` exports:
+
+| Method       | Path                                  | Response                             |
+|--------------|---------------------------------------|--------------------------------------|
+| `GET`        | `/v2/`                                | API version check                    |
+| `GET`, `HEAD`| `/v2/<namespace>/<name>/manifests/<reference>` | Image index (tag or digest) or image manifest (digest) |
+| `GET`, `HEAD`| `/v2/<namespace>/<name>/blobs/<digest>` | Config blob or disk layer          |
+
+The repository is `<namespace>/<export name>` and the artifact is tagged
+`latest`. Pushing, blob uploads, deletion, tag listing and catalog requests are
+not implemented and return the corresponding OCI error codes.
+
+The server answers every request without credentials, including `GET /v2/`, with
+`401` and `WWW-Authenticate: Basic`. Registry clients take the authentication
+scheme from the unauthenticated `GET /v2/` response and only send credentials
+when it carries a challenge. The username is ignored and the password is the
+export token, the same token that authorizes the volume downloads of a `Volumes`
+export. The endpoint is served on the existing TLS port with the export
+certificate.
+
+The blob digest and size from the descriptor computation are returned in the
+`Docker-Content-Digest` and `Content-Length` headers. A request with
+`Range: bytes=N-` is answered with `206` and a `Content-Range` header: the
+server compresses the layer from its start and discards the first N bytes.
+Registry clients use this to resume a blob read after a dropped connection.
+
 ### OCI Layout Streaming Endpoint (export server)
 
-A new `/export.oci.tar` endpoint is added to the export server. It streams
-an OCI image layout archive directly from the mounted PVCs without
-intermediate storage. The endpoint is available for `VirtualMachine`,
-`VirtualMachineSnapshot`, and `VirtualMachineTemplate` source kinds.
-
-#### OCI Image Layout Structure
+The `/export.oci.tar` endpoint of a `format: OCI` export streams an OCI image
+layout archive directly from the mounted PVCs without intermediate storage,
+authorized with the export token like the volume downloads.
 
 ```
 export.oci.tar
@@ -278,84 +397,43 @@ export.oci.tar
       <index-digest>                Image Index JSON
       <manifest-digest>             Image Manifest JSON
       <config-digest>               VM or VirtualMachineTemplate JSON
-      <disk1-digest>                disk image (streamed from PVC)
-      <disk2-digest>                disk image (streamed from PVC)
+      <disk-digest>                 disk image (streamed from PVC)
 ```
 
-#### Streaming Strategy
-
-TAR headers require the file size and path (which includes the content
-digest) before data is written. For compressed disk blobs, neither is known
-until after compression. The export server uses a two-pass approach to
-avoid scratch space:
-
-**Pass 1 - compute digests (runs on startup, export becomes ready after):**
-
-1. Generate the config blob (VM or template JSON), compute its digest/size
-2. Stat each disk file to determine its size
-3. Read each disk file sequentially, compressing with zstd, and compute the
-   SHA-256 digest of the output (only a running hash state is needed, no
-   scratch space)
-4. Generate the manifest and index JSON with all digests and sizes
-
-**Pass 2 - stream the TAR (runs on each download request):**
-
-5. Write `oci-layout`, `index.json`, index blob, manifest blob, and config
-   blob (all in memory from pass 1)
-6. Re-read each disk file from the mounted PVC and stream it into the TAR
-   under `blobs/sha256/`
-
-Zstd compression must be deterministic so that pass 1 and pass 2 produce
-byte-identical output. This is achieved by using a fixed compression level
-and the same `zstd.Encoder` configuration in both passes. Zstd is
-deterministic by default when encoder options are held constant.
-
-For compressed raw disks, pass 1 compresses through a counting hash writer
-to record both the compressed size and digest without storing the output.
+TAR headers need the size and digest of a file before its data. Both come from
+the descriptor computation, and the disks are compressed again while streaming.
 
 ### Status Links Integration
 
-The OCI layout URL is added to `status.links` as a new
-`ExportManifestType` constant (`"oci"`). The URL is included in both
-internal and external links, accessible through `virt-exportproxy`.
+`format: OCI` exports publish two `ExportManifestType` links in `status.links`,
+both internal and external:
 
-### Architecture: Extend `VirtualMachineExport`
+* `oci`: the URL of `/export.oci.tar`
+* `ociRegistry`: a registry reference without scheme, usable as
+  `docker://<value>` with skopeo or `oci://<value>` with oras:
+  * Internal: `virt-export-<name>.<namespace>.svc/<namespace>/<name>:latest`
+  * External: `<virt-exportproxy host>/<namespace>/<name>:latest`
 
-This proposal adds `VirtualMachineTemplate` as a new source kind.
+The links are present while `Ready` is `True`. `format: OCI` exports publish no
+volume links.
 
-`VirtualMachineTemplate` exports only support the OCI format. The existing
-per-volume raw/gzip download links are not generated for template sources,
-since individual disk images without the template definition are not useful
-for distribution.
+#### `virt-exportproxy`
 
-**Changes:**
+Registry clients call `/v2/` at the root of the host, while `virt-exportproxy`
+routes under `/api/export.kubevirt.io/...`. The proxy additionally serves:
 
-* `VirtualMachineExport` accepts `VirtualMachineTemplate` as
-  `spec.source.kind` (with `apiGroup: template.kubevirt.io`)
-* Export controller resolves template DataVolumeTemplates to PVCs
-* `status.links` for template exports only includes the OCI layout URL
-* `virtctl vmexport` gets OCI download subcommands
+* `GET /v2/`, answered by the proxy itself with `401` and the Basic challenge
+* `/v2/<namespace>/<name>/...`, forwarded unchanged to the export service of
+  the `VirtualMachineExport` `<name>` in `<namespace>`, using the same backend
+  lookup as the existing path
 
-### End-to-End Flow
+### `VirtualMachineTemplate` Source Kind
 
-```
-User                                   kubevirt/kubevirt
-----                                   ----------------
-Create VirtualMachineExport
-  source:
-    kind: VirtualMachine           Export controller picks it up
-    (or VirtualMachineTemplate) ->   resolves source -> PVCs
-                                      creates Service + exporter pod
-                                      mounts PVCs + resource ConfigMap
-                                    Export server serves:
-                                      /volumes/disk1/disk.img    (VM, VMS)
-                                      /volumes/disk1/disk.img.gz (VM, VMS)
-                                      /export.oci.tar            (VM, VMS, VMT)
-```
-
-### Export Controller: `VirtualMachineTemplate` Source Handler
-
-A new source handler implementing the `ExportSource` interface:
+`VirtualMachineExport` accepts `VirtualMachineTemplate` as `spec.source.kind`
+(with `apiGroup: template.kubevirt.io`). Template exports only support
+`format: OCI`, since individual disk images without the template definition
+are not useful for distribution. A new source handler implementing the
+`ExportSource` interface:
 
 1. Fetch the `VirtualMachineTemplate` and validate it has `Ready=True`
 2. Extract the embedded VM spec from `spec.virtualMachine`
@@ -374,37 +452,179 @@ A new source handler implementing the `ExportSource` interface:
    (cluster-specific fields stripped)
 6. Create the exporter pod with resolved PVCs and ConfigMap mounted
 
+### `VirtualMachineRegistryExport`
+
+`VirtualMachineRegistryExport` is a namespaced resource of the
+`registryexport.kubevirt.io` API group, served by a controller in
+[kubevirt/virt-registry-export](https://github.com/kubevirt/virt-registry-export).
+It pushes the OCI artifact of a `VirtualMachine`, `VirtualMachineSnapshot` or
+`VirtualMachineTemplate` to an OCI registry. Like `VirtualMachineBackup` it
+creates and owns a `VirtualMachineExport`, and it bounds the lifetime of that
+export.
+
+#### API
+
+```go
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
+type VirtualMachineRegistryExportSpec struct {
+    // +kubebuilder:validation:XValidation:rule="self.kind in ['VirtualMachine', 'VirtualMachineSnapshot', 'VirtualMachineTemplate']",message="source must be a VirtualMachine, VirtualMachineSnapshot or VirtualMachineTemplate"
+    Source corev1.TypedLocalObjectReference `json:"source"`
+    Target VirtualMachineRegistryExportTarget `json:"target"`
+    // TTLDuration limits the lifetime of the owned VirtualMachineExport,
+    // including the copy. Defaults to 2h.
+    // +optional
+    TTLDuration *metav1.Duration `json:"ttlDuration,omitempty"`
+}
+
+// +kubebuilder:validation:XValidation:rule="has(self.registry)",message="registry is required"
+type VirtualMachineRegistryExportTarget struct {
+    // +optional
+    Registry *VirtualMachineRegistryExportRegistryTarget `json:"registry,omitempty"`
+}
+
+type VirtualMachineRegistryExportRegistryTarget struct {
+    // URL is the target reference, e.g. docker://registry.example.com/vms/fedora:v1.
+    // The tag defaults to latest.
+    // +kubebuilder:validation:MaxLength=2048
+    // +kubebuilder:validation:XValidation:rule="self.startsWith('docker://')",message="url must use the docker:// scheme"
+    URL string `json:"url"`
+    // SecretRef names a Secret in the resource namespace with the keys
+    // accessKeyId and secretKey.
+    // +optional
+    // +kubebuilder:validation:XValidation:rule="!format.dns1123Subdomain().validate(self).hasValue()",message="secretRef must be a valid Secret name"
+    SecretRef *string `json:"secretRef,omitempty"`
+    // CertConfigMap names a ConfigMap in the resource namespace with CA
+    // certificates for the registry.
+    // +optional
+    // +kubebuilder:validation:XValidation:rule="!format.dns1123Subdomain().validate(self).hasValue()",message="certConfigMap must be a valid ConfigMap name"
+    CertConfigMap *string `json:"certConfigMap,omitempty"`
+    // InsecureSkipTLSVerify disables TLS verification and allows plain HTTP.
+    // +optional
+    InsecureSkipTLSVerify *bool `json:"insecureSkipTLSVerify,omitempty"`
+}
+
+type VirtualMachineRegistryExportStatus struct {
+    Conditions []metav1.Condition `json:"conditions,omitempty"`
+    // ExportName is the name of the owned VirtualMachineExport.
+    ExportName string `json:"exportName,omitempty"`
+    // URL is the reference the artifact was pushed to.
+    URL string `json:"url,omitempty"`
+    // Digest is the digest of the pushed image index.
+    Digest string `json:"digest,omitempty"`
+}
+```
+
+The URL scheme and the credential Secret format match the CDI registry
+source, so the same Secret can be used to push an artifact and to import it
+again.
+
+**Condition types and reasons:**
+
+| Condition     | Status  | Reasons                                        |
+|---------------|---------|------------------------------------------------|
+| `Progressing` | `True`  | `CreatingExport`, `WaitingForExport`, `Copying`|
+| `Progressing` | `False` | `Pushed`, `PushFailed`, `ExportFailed`         |
+| `Ready`       | `True`  | `Pushed`                                       |
+| `Ready`       | `False` | `PushFailed`, `ExportFailed`                   |
+
+`ExportFailed` covers a failed or rejected export and an expired TTL. The
+message of `PushFailed` holds the error.
+
+#### Flow
+
+1. The controller creates a `VirtualMachineExport` with `format: OCI` and the
+   resource as owner, without `tokenSecretRef`, so the export controller
+   generates the token Secret and owns it. The export gets the `ttlDuration`
+   of the `VirtualMachineRegistryExport` unchanged.
+2. When the export is `Ready`, the controller reads the internal `ociRegistry`
+   link, the CA from `status.links.internal.cert` and the token Secret name from
+   `status.tokenSecretRef`.
+3. The controller creates the copy Pod. It copies all image instances of the
+   index from `docker://<internal ociRegistry link>` to
+   `spec.target.registry.url`.
+   The token Secret is mounted as source password, the export CA is passed as
+   an environment variable (a public certificate) as source trust, and the
+   referenced Secret and ConfigMap are mounted for the target. The Pod has a
+   required pod affinity to the exporter pod (selector on the export service
+   label, `topologyKey: kubernetes.io/hostname`), so the data read stays on
+   the node and only the push to the registry crosses the network.
+4. On success the Pod writes the index digest to its termination message and
+   exits. The copier retries transient errors (network errors, `5xx`, an export
+   that is not ready) with backoff until the export TTL ends. Permanent errors
+   (authentication, authorization, TLS, unknown repository) end the Pod with the
+   error in its termination message. A retry reuses the layers already in the
+   registry and restarts the layers that were in flight from their first byte.
+   When the exporter pod restarts, for example on certificate rotation, the
+   retries wait until the export is `Ready` again.
+5. The controller sets `status.url` and `status.digest`, `Ready` to `True`
+   and deletes the owned export, which deletes the token Secret. On failure it
+   sets `Ready` to `False` with reason `PushFailed` and deletes the owned
+   export, which releases the PVCs. When the TTL expires before the push
+   finishes, `Ready` is `False` with reason `ExportFailed`.
+
+Deleting a `VirtualMachineRegistryExport` deletes its export and copy Pod
+through owner references, and the export deletes its token Secret.
+
+#### Credentials
+
+The credential Secret and CA ConfigMap must be in the namespace of the
+`VirtualMachineRegistryExport`. They are only mounted into the copy Pod and
+never read by the controller. This is the same trust model as the CDI registry
+source `secretRef`. The controller has no permission on Secrets or
+ConfigMaps.
+
+The copy Pod needs network access to the target registry and to the export
+service.
+
+#### Deployment
+
+`kubevirt/virt-registry-export` is deployed like `kubevirt/virt-import`
+(VEP #395): kubebuilder v4 scaffolding, a released manifest bundle for
+standalone installation, and a `csv-generator` that HCO folds into its merged
+CSV. It has no `KubeVirt` CR feature gate. The `OCIExport` gate of the
+`KubeVirt` CR controls the `VirtualMachineExport` it relies on, and the
+controller reports `ExportFailed` when the export is rejected.
+
+Two images are built: `virt-registry-export-controller` and
+`virt-registry-export-copier`, the program of the copy Pod. The copier copies
+the artifact with the registry client library `go.podman.io/image/v5`, the
+library behind skopeo, and writes the index digest or the error to the
+termination message. The controller receives the copier image as a command
+line flag.
+
+The controller needs `get`, `list`, `watch`, `create` and `delete` on
+`virtualmachineexports` and Pods in the namespaces it serves, and no
+permission on Secrets or ConfigMaps.
+
 ### CLI: virtctl vmexport
 
 ```shell
-# Export a VirtualMachine to a local OCI archive
-$ virtctl vmexport create my-vm-export --vm=my-vm
+# Export a VirtualMachine as OCI artifact and download it as OCI archive
+$ virtctl vmexport create my-vm-export --vm=my-vm --format=oci
 $ virtctl vmexport download my-vm-export \
     --output my-vm.oci.tar --format=oci
 
-# Export a VirtualMachineTemplate to a local OCI archive
+# Export a VirtualMachineTemplate (always OCI)
 $ virtctl vmexport create my-tpl-export --vmtemplate=fedora-template
-$ virtctl vmexport download my-tpl-export \
-    --output fedora.oci.tar --format=oci
 
-# Then push to a registry with standard tools:
-$ oras copy --from-oci-layout ./fedora.oci.tar:latest \
-    registry.example.com/templates/fedora:v1
-$ skopeo copy oci-archive:fedora.oci.tar \
-    docker://registry.example.com/templates/fedora:v1
+# Or copy from the registry endpoint with any registry client, using the
+# ociRegistry link from status.links and the export token as password:
+$ skopeo copy --all --src-creds any:<export token> --src-cert-dir ./ca \
+    docker://<ociRegistry link> \
+    docker://registry.example.com/vms/my-vm:v1
 ```
 
 **New flags on `virtctl vmexport create`:**
 
-| Flag           | Default | Description                                                                                  |
-|----------------|---------|----------------------------------------------------------------------------------------------|
-| `--vmtemplate` | -       | Source `VirtualMachineTemplate` name (mutually exclusive with `--vm`, `--snapshot`, `--pvc`) |
+| Flag           | Default   | Description                                                                                  |
+|----------------|-----------|----------------------------------------------------------------------------------------------|
+| `--vmtemplate` | -         | Source `VirtualMachineTemplate` name (mutually exclusive with `--vm`, `--snapshot`, `--pvc`) |
+| `--format`     | `volumes` | Export format, sets `spec.format`: `volumes` or `oci`. `--vmtemplate` implies `oci`          |
 
-**Extended flags on `virtctl vmexport download`:**
-
-| Flag       | Default | Description                                        |
-|------------|---------|----------------------------------------------------|
-| `--format` | `gzip`  | Download format: `raw`, `gzip`, or `oci` (new) |
+`virtctl vmexport download --format=oci` downloads `/export.oci.tar` and works
+with `--port-forward`. Pushing to a registry is done by creating a
+`VirtualMachineRegistryExport` (`kubectl apply`). A dedicated CLI is not part of
+this proposal.
 
 ### RBAC
 
@@ -417,12 +637,6 @@ export controller `ClusterRole`:
   verbs: [ "get", "list", "watch" ]
 ```
 
-### Verifying Exported Artifacts
-
-Until a dedicated import mechanism exists, a verification script based on
-existing CLI tools will be provided to validate the OCI layout structure
-and confirm that exported disks can be re-imported.
-
 ## API Examples
 
 ### Export a `VirtualMachineTemplate`
@@ -434,11 +648,43 @@ metadata:
   name: my-template-export
   namespace: my-templates
 spec:
+  format: OCI
   source:
     apiGroup: template.kubevirt.io
     kind: VirtualMachineTemplate
     name: fedora-template
   ttlDuration: 4h
+```
+
+### Push a `VirtualMachine` to a registry with credentials
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: registry-credentials
+  namespace: my-vms
+type: Opaque
+stringData:
+  accessKeyId: myuser
+  secretKey: mypassword
+---
+apiVersion: registryexport.kubevirt.io/v1alpha1
+kind: VirtualMachineRegistryExport
+metadata:
+  name: my-vm-push
+  namespace: my-vms
+spec:
+  source:
+    apiGroup: kubevirt.io
+    kind: VirtualMachine
+    name: my-vm
+  target:
+    registry:
+      url: docker://registry.example.com/vms/my-vm:v1
+      secretRef: registry-credentials
+      certConfigMap: registry-ca
+  ttlDuration: 1h
 ```
 
 ## Alternatives
@@ -485,6 +731,16 @@ arbitrarily many disk layers in one self-contained artifact.
   more is a natural extension
 * Avoids cross-repo version coordination
 
+### Push to the registry from `VirtualMachineExport`
+
+A `spec.target.registry` field on `VirtualMachineExport` would make the export
+pod push the artifact. It was rejected because:
+
+* The API would hold registry credentials, CA handling and TLS settings, which
+  is outside its purpose of exposing artifacts
+* A push gives the export a job-shaped lifecycle inside an object that
+  otherwise is a server
+
 ### Generate OCI artifact client-side in virtctl
 
 The CLI could download raw disks via the existing VMExport mechanism and
@@ -509,10 +765,10 @@ images, with an empty config blob. This was rejected because:
 
 ### Single-pass streaming with scratch space
 
-The export server could write the OCI layout to a scratch volume first,
-then serve it directly on subsequent downloads. The tradeoff is scratch
-space equal to the total export size. The two-pass approach is preferred
-because it needs no additional storage.
+The export server could write the compressed blobs to a scratch volume first,
+then serve them directly. The tradeoff is scratch space equal to the total
+export size. Computing descriptors in an init container and compressing again
+while serving is preferred because it needs no additional storage.
 
 ### Use gzip instead of zstd for disk layer compression
 
@@ -529,46 +785,43 @@ Minimal impact. The export controller adds one new source handler for
 `VirtualMachineTemplate`. The actual export work is handled by the existing
 per-export pod infrastructure with TTL-based cleanup.
 
+`OCI` exports read each disk once in the init container, once per pulled layer
+and once per archive download. `Volumes` exports are not affected.
+
 ## Update/Rollback Compatibility
 
-Both changes are additive:
+All changes are additive:
 
-* The OCI endpoint adds a new handler to the export server. Rolling back
-  means `/export.oci.tar` is not available; existing raw/gzip downloads
-  are unaffected.
+* `spec.format` defaults to `Volumes`, so existing exports behave as before.
+  After a rollback the older schema drops `spec.format`, and an older
+  controller handles a stored `OCI` export as a `Volumes` export.
 * The `VirtualMachineTemplate` source kind is rejected as unknown on
   rollback. Existing VM, snapshot, and PVC exports are unaffected.
+* `/export.oci.tar` is only served by `format: OCI` exports. Alpha clients
+  need to set the format when creating the export.
+* `VirtualMachineRegistryExport` is versioned and released independently of
+  KubeVirt. It requires a KubeVirt version with `spec.format`.
 
 The OCI artifact format is versioned via the `artifactType` media type.
 Format changes are handled by introducing a new artifact type version.
 
 ## Functional Testing Approach
 
-* Unit tests: manifest/index generation, config blob serialization, TAR
-  layout structure, template source handler resolution
+* Unit tests: manifest/index generation, config blob serialization, descriptor
+  computation, registry endpoint (manifests, blobs, Basic authentication, error
+  codes), TAR layout structure, template source handler resolution, `format`
+  validation, `VirtualMachineRegistryExport` reconciliation. A test compresses a disk as the
+  init container and as the export server do and asserts that both digests equal
+  the descriptor digest, and a ranged blob request returns the bytes of the full
+  blob from the offset
 * Functional tests: VM and template export, TTL expiration,
   error cases (missing/unready template, inaccessible PVCs)
-
-## Implementation Phases
-
-### Phase 1: OCI format and `VirtualMachine` export
-
-* OCI manifest and index generation for the `VirtualMachine` artifact type
-* Config blob generation from VM spec
-* OCI image layout TAR streaming
-* `/export.oci.tar` endpoint handler with token authentication
-* `--format=oci` flag on `virtctl vmexport download`
-
-This phase works entirely within the existing `VirtualMachine` source kind.
-
-### Phase 2: `VirtualMachineTemplate` source kind
-
-* Add `VirtualMachineTemplate` as a new source kind to
-  `VirtualMachineExport`
-* Template source handler: fetch template, extract VM spec, resolve
-  DataVolumeTemplates to PVCs
-* OCI manifest and config blob generation for the template artifact type
-* `--vmtemplate` flag on `virtctl vmexport create`
+* Functional tests for Beta cover the Beta graduation criteria, with the
+  registry endpoint pulled by skopeo, oras and CDI registry import through the
+  internal service and `virt-exportproxy`, and `VirtualMachineRegistryExport`
+  pushing to a registry with and without credentials, with a custom CA and with
+  TLS verification disabled, and resuming after a dropped connection and after
+  an exporter pod restart
 
 ## Graduation Requirements
 
@@ -597,7 +850,31 @@ This phase works entirely within the existing `VirtualMachine` source kind.
 - [ ] `virtctl vmexport create --vmtemplate` functional
 - [ ] Unit and functional tests pass
 
-### Beta / GA (future)
+### Beta (v1.11)
 
-- [ ] Import mechanism implemented (separate design)
-- [ ] Round-trip export/import tested for both VMs and templates
+- [ ] `spec.format` with `Volumes` default, validated with CEL, `Ready`
+  independent of descriptor computation for `Volumes` exports
+- [ ] Descriptors computed in an init container, failures reported as
+  `DigestsFailed`
+- [ ] Registry endpoint serves VM, snapshot and template exports to skopeo,
+  oras and CDI registry import, authenticated with the export token, and is
+  served externally by `virt-exportproxy`
+- [ ] `/export.oci.tar` and `virtctl vmexport download --format=oci` work with
+  `format: OCI` exports, `virtctl vmexport create --format` functional
+- [ ] `VirtualMachineRegistryExport` pushes VM, snapshot and template exports
+  with and without credentials, with a custom CA and with TLS verification
+  disabled, runs its copy Pod on the node of the exporter pod, and reports
+  failures as `PushFailed`
+- [ ] `kubevirt/virt-registry-export` released as standalone bundle and
+  integrated in HCO
+- [ ] Import mechanism implemented (VEP #395), round-trip export/import
+  tested for both VMs and templates
+- [ ] OCI export functional tests gating on CI
+- [ ] User guide documentation published
+- [ ] `OCIExport` feature gate moved to Beta
+
+### GA
+
+- [ ] No API changes during Beta
+- [ ] Feedback from production use
+- [ ] Import mechanism (VEP #395) ready for production round trips
