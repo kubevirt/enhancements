@@ -30,6 +30,7 @@ oVirt solves this using direct `qemu-nbd --bitmap` manipulation, but its design 
 - Enable incremental backups for stopped VMs using persisted QCOW2 dirty bitmaps.
 - Prevent data corruption from VM start/delete/migration during backup.
 - Fall back to full backup if no checkpoint is available.
+- Back up VMs and disks with no CBT state without starting the VM.
 
 ## Non Goals
 
@@ -46,6 +47,7 @@ oVirt solves this using direct `qemu-nbd --bitmap` manipulation, but its design 
 * As a KubeVirt user, I want to back up my stopped VM incrementally so that I avoid full copies during maintenance windows.
 * As a KubeVirt admin managing many VMs, I want incremental backups of stopped VMs so that I reduce nightly backup time and storage consumption.
 * As a backup vendor, I want to use the same VirtualMachineBackup API for both online and offline incremental backups.
+* As a backup vendor, my backup policies run on every VM whether it is running or not. I want the offline backup of a VM without CBT state (never started, never run with CBT, or with a disk added while stopped) to succeed with a full backup instead of failing.
 
 ## Repos
 
@@ -112,6 +114,36 @@ Checkpoint retention policy is outside the scope of this VEP.
 ### After the VM starts
 
 Nothing is done with checkpoints at boot. virt-launcher reuses the overlay as it is, so offline bitmaps stay in place. The base checkpoint is redefined at the next online backup, the same way as for online checkpoints.
+
+### Backing up VMs without CBT state (Beta)
+
+In Alpha, every eligible volume must already have CBT state, created by virt-launcher when the VM runs with CBT enabled. The backup fails otherwise. This happens when the VM was never started, when it never ran with CBT, or when a volume became eligible while the VM was stopped.
+
+In Beta, a disk without an overlay is read directly and backed up as full, instead of failing the backup. Its overlay is created at the next boot, as today, so the first backup after that boot is full for that disk, and later backups are incremental. This allows covering VMs without a bound VMState PVC, which have no overlays at all, and disks added while the VM is stopped.
+
+The tracker advances only if the backup added a new bitmap to at least one disk.
+
+#### Backup pod
+
+The offline backup runs its own backup pod, split into prepare, serve and push steps, following a design proposed by @acedus. Each step has one job, which addresses earlier feedback that the export path took on too many.
+
+- **Prepare** sets up CBT state, and is the only step that writes it: it prunes stale bitmaps and adds the new checkpoint bitmap.
+- **Serve** (pull mode) is the only actual export step. It serves volume data over a secure endpoint and reuses the existing export machinery (certificates, token, endpoint) on purpose.
+- **Push** copies volume data to the target PVC.
+
+Serve and push only read volume data.
+
+Today the backup pod runs as a VirtualMachineExport, which gives it the secure data path without reimplementing it. Moving it to a dedicated backup pod outside VirtualMachineExport can be considered later. Not in scope for Beta.
+
+#### Shared access to the CBT state
+
+The prepare step and virt-launcher run at different times but modify the same overlays on the VMState PVC. Each must be able to modify what the other wrote.
+
+Only the prepare step writes CBT state, serve and push stay read-only. The current idea is:
+
+* Run the whole backup pod with UID/GID 107, as non-root virt-launcher pods, so that reading disks and writing the push target behave as in online backups. If the prepare step runs into files it cannot write, it fails with a clear error.
+* For SELinux, rely on the relabeling done when a pod mounts the VMState PVC.
+* Validate existing overlays before modifying them and pass the data file explicitly.
 
 ### Known limitations
 
@@ -210,6 +242,9 @@ On upgrade, offline backup becomes available behind a feature gate. On rollback,
 - CR deletion during backup (pull mode): tracker advanced, export pod cleaned up.
 - Incremental chain continuity: Full, Incremental, Incremental chain; each backup creates a bitmap; third backup's extents reflect only writes since the second.
 - Offline checkpoint survives VM start: the next online incremental redefines it and stays incremental.
+- VM that was never started: the first backup is full, in push and pull mode.
+- VM without a bound VMState PVC: the backup creates no state. After the first boot, the next backup is full and the one after it is incremental.
+- Disk added while the VM is stopped: the new disk is full and the other disks are incremental. After the next boot, the first backup is full for the new disk and later backups are incremental.
 
 ## Implementation Phases
 
@@ -227,15 +262,27 @@ On upgrade, offline backup becomes available behind a feature gate. On rollback,
 - Feature gate enabled by default.
 - No data corruption incidents reported during Alpha.
 - E2E tests passing in CI for at least one release cycle.
+- Offline backup of a VM without a bound VMState PVC succeeds as a full backup, in push and pull mode.
+- A disk without an overlay is backed up as full instead of failing the backup.
+- Push mode TTL, so that a push backup that hangs cannot hold VM start indefinitely.
+- Backup pod split into prepare, serve and push, with only prepare writing CBT state.
+- Shared access to the VMState PVC defined and implemented.
+- Shared access validated on an SELinux-enforcing cluster, including two backups that share a target PVC.
 
 ### GA (TBD)
 
 - Feature gate removal.
 - Stable in Beta for at least one release cycle.
 
+### Future work
+
+- Creating the overlay in the prepare step for disks without one, so that the backup after the first full is already incremental. If the overlay cannot be created, the disk falls back to a raw full backup. For example, a VMState PVC created for TPM or EFI before CBT was enabled has no room for CBT state, because the CBT overhead is only added when the PVC is created.
+- Creating the VMState PVC when needed, and incremental backups for VMs without CBT state. Postponed until Declarative VMState ([VEP 312](../../312-declarative-vmstate/vep.md)) matures.
+
 ## References
 
 - VEP #25: [Storage agnostic incremental backup using qemu](https://github.com/kubevirt/enhancements/blob/main/veps/sig-storage/incremental-backup.md)
 - VEP #25.1: [Advanced checkpoint management](https://github.com/kubevirt/enhancements/pull/400)
 - VEP #90: [Utility Volumes](https://github.com/kubevirt/enhancements/blob/main/veps/sig-storage/utility-volumes.md)
+- VEP #312: [Declarative VMState PVC](../../312-declarative-vmstate/vep.md)
 - oVirt Backup API: https://www.ovirt.org/develop/release-management/features/storage/incremental-backup.html
