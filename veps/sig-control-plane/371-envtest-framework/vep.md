@@ -5,7 +5,7 @@
 ### Target releases
 
 - This VEP targets alpha for version: v1.10.0
-- This VEP targets beta for version:
+- This VEP targets beta for version: v1.11.0
 - This VEP targets GA for version:
 
 ### Release Signoff Checklist
@@ -14,7 +14,7 @@ Items marked with (R) are required *prior to targeting to a milestone / release*
 
 - [x] (R) Enhancement issue created, which links to VEP dir in [kubevirt/enhancements] (not the initial VEP PR)
 - [x] (R) Alpha target version is explicitly mentioned and approved
-- [ ] (R) Beta target version is explicitly mentioned and approved
+- [x] (R) Beta target version is explicitly mentioned and approved
 - [ ] (R) GA target version is explicitly mentioned and approved
 
 ## Overview
@@ -105,6 +105,8 @@ examples:
 - Replacing functional tests (infrastructure integration still needs real
   clusters) or unit tests (fastest feedback for single components).
 - Testing real hypervisor behavior (QEMU, KVM).
+- Downstream CI mirroring and the policy and upgrade guarantees of VEPs
+  #309/#471; these are separate from this framework's upstream graduation.
 
 ## Definition of Users
 
@@ -137,6 +139,13 @@ examples:
 
 ## Design
 
+The framework foundation is present in v1.10.0; generation and container-path CEL
+coverage have since merged. The fake-libvirt/handler, admission and instancetype
+extensions are not all delivered. The design and API examples describe the target
+framework, not a claim that all options are available today. Track delivery and
+evidence in [issue #371](https://github.com/kubevirt/enhancements/issues/371), with
+the per-stage scope recorded in [Graduation Requirements](#graduation-requirements).
+
 ### Core Components
 
 **envtest**: Part of the [controller-runtime][] project and the standard
@@ -159,7 +168,7 @@ production virt-controller uses, wired to envtest via real shared
 informers. The VM controller and all its synchronizer sub-controllers
 run in-process alongside the VMI controller. virt-handler (which also
 acts as a controller, updating VMI status), the workload-update
-(migration) controller, and virt-operator are also supported as optional
+(migration) controller, and virt-operator are proposed as optional
 components (`WithVirtHandler`, `WithWorkloadUpdateController`,
 `WithVirtOperator`).
 
@@ -184,6 +193,9 @@ its own supporting doc or follow-up VEP — and is therefore scoped to Beta
 (see [Graduation Requirements](#graduation-requirements)).
 
 ### Framework Options
+
+These examples describe the target API; optional components remain subject to
+the delivery status above.
 
 ```go
 f := framework.New()                              // base: VM (inc. instancetype) + VMI controllers
@@ -260,6 +272,8 @@ intentionally thin — it wires up real controllers and lets tests use
 the same client and matcher APIs already familiar from functional tests.
 
 ### Framework Setup
+
+The following is a target usage example, not the current merged startup API.
 
 ```go
 f := framework.New(
@@ -350,8 +364,11 @@ compile, producing an immediate signal — no separate contract test is
 needed.
 
 **CI integration**: The `make test-integration` target runs all integration
-tests on every PR alongside `make test` (unit tests). Like unit tests, the
-target is wrapped in `hack/dockerized` and runs inside the same build
+tests on every PR against `main` and release branches starting with
+`release-1.11`, once it is cut after v1.11 GA, alongside `make test` (unit tests).
+The job is non-voting during Alpha and becomes a voting pre-merge check before
+Beta graduation. Earlier release branches are excluded. Like
+unit tests, the target is wrapped in `hack/dockerized` and runs inside the same build
 container image. The `kube-apiserver` and `etcd` binaries required by
 envtest are baked into that image at a pinned Kubernetes version — the
 latest version supported by the target KubeVirt release as defined in the
@@ -371,6 +388,8 @@ correctly exercises the relevant controller paths.
 
 ## Implementation History
 
+- **2026-11-30**: Proposed v1.11.0 Beta scope and delivery/evidence assessment;
+  no graduation or CI gate change declared.
 - **2026-08-17**: VEP proposed.
 - **2026-08 (PoC)**: Framework PoC posted as PRs #18726–#18731
   (superseding PR #18238) — 20 tests across 8 categories with VM (inc.
@@ -392,62 +411,91 @@ solely by the target release versions recorded in the VEP metadata above.
 
 ### Alpha (v1.10.0)
 
+The checklist records the foundation shipped in v1.10.0.
+
 Build:
 
-- envtest with all KubeVirt CRDs; real VM (with all synchronizers,
-  including instancetype) and VMI controllers in-process; pod simulator;
-  optional webhook server; the `make test-integration` CI target.
-- Representative tests: VM lifecycle, generation tracking and
-  ControllerRevision lifecycle, regression tests (#16719, #16071), CRD
-  validation, webhook admission, instancetype ControllerRevision
-  upgrades (migrated from functional tests).
+- [x] envtest with KubeVirt CRDs, real VM/VMI controllers, pod simulator and
+  `make test-integration`; builder-provided API-server/etcd binaries
+  ([#18726](https://github.com/kubevirt/kubevirt/pull/18726),
+  [#18841](https://github.com/kubevirt/kubevirt/pull/18841)); present in v1.10.0.
+- [x] VM lifecycle coverage through Scheduled, included in #18726.
 
 Criteria:
 
-- `make test-integration` runs on every PR as a **non-voting** job.
-- Flakiness is monitored via the standard KubeVirt CI dashboard.
-- Contributors are encouraged, but not required, to include integration
-  tests for controller changes.
+- [x] Always-run, non-voting upstream job for every PR against `main`
+  ([project-infra#5478](https://github.com/kubevirt/project-infra/pull/5478));
+  release branches predating `release-1.11` are excluded. Coverage extends to
+  `release-1.11` once it is cut after v1.11 GA and to subsequent release branches.
+- [x] Integration tests remain encouraged, not required, for controller changes;
+  the stronger contributor guidance remains a Beta criterion.
 
-### Beta
+### Beta (v1.11.0)
 
 Build:
 
-- Fake libvirt gRPC server for domain XML and virt-handler simulation
+- [x] Generation tracking and associated ControllerRevision coverage
+  ([#18728](https://github.com/kubevirt/kubevirt/pull/18728)); merged after the
+  v1.10.0 code snapshot, not part of its shipped Alpha coverage.
+- [x] Container-path CRD/CEL validation coverage
+  ([#19707](https://github.com/kubevirt/kubevirt/pull/19707)); also post-v1.10.0.
+- [ ] Instancetype controller, ControllerRevision upgrades and regression
+  coverage for #16719/#16071
+  ([#18727](https://github.com/kubevirt/kubevirt/pull/18727), dependent on #16499).
+- [ ] Optional webhook server and admission coverage
+  ([#18729](https://github.com/kubevirt/kubevirt/pull/18729)).
+- [ ] Remaining representative schema/CEL/admission coverage
+  ([#18730](https://github.com/kubevirt/kubevirt/pull/18730)).
+
+- [ ] Fake libvirt gRPC server for domain XML and virt-handler simulation
   (VMIs reach Running); workload-update controller.
-- Further functional-test migrations (instancetype application,
+- [ ] Further functional-test migrations (instancetype application,
   requirements, revisions).
 
 Criteria:
 
-- Guidelines published covering when integration tests are a
+- [ ] Link the CI monitoring report and flake triage; job configuration alone
+  does not verify monitoring or stability.
+- [ ] Link the implementation and documentation evidence in issue #371 to
+  demonstrate completion of the Beta scope.
+- [ ] Guidelines published covering when integration tests are a
   nice-to-have vs. a hard requirement for PRs touching controller logic.
-- VEP template updated to reference the integration test framework as an
+- [ ] VEP template updated to reference the integration test framework as an
   option in the Functional Testing Approach section.
-- Suite demonstrates a low, monitored flake rate over at least one full
-  release cycle while still non-voting.
+- [ ] Suite demonstrates a low, monitored flake rate over at least one full
+  release cycle while still non-voting. Record the observation interval,
+  run counts, failures and triage; configuration or elapsed time alone is
+  insufficient.
+- [ ] Promote the upstream integration job to a **voting** pre-merge check
+  before Beta graduation, after the non-voting observation period and flake
+  triage. Link the merged job configuration and CI results demonstrating that
+  failures block merge for eligible PRs. Target approval alone does not change
+  CI policy.
+
+Explicitly retarget or agree a criteria change if v1.11.0 cannot meet these
+requirements.
 
 ### GA
 
 Build (extended coverage):
 
-- virt-operator install/upgrade lifecycle testing.
-- Live migration API: migration object lifecycle and migration
+- [ ] virt-operator install/upgrade lifecycle testing.
+- [ ] Live migration API: migration object lifecycle and migration
   controller phase transitions (as OpenStack Nova tests live migration
   through the API layer without a real backend).
-- CDI (DataVolume/DataSource) and storage (snapshot/restore) controller
+- [ ] CDI (DataVolume/DataSource) and storage (snapshot/restore) controller
   logic against the API server.
-- Multi-node migration simulation with a stateful fake libvirt, enabling
+- [ ] Multi-node migration simulation with a stateful fake libvirt, enabling
   the real domain manager and converter to run against in-memory domain
   state.
 
 Criteria:
 
-- Promoted to a **voting** pre-merge check once the suite has
-  demonstrated zero flakes across multiple release cycles with a
-  representative test count (Alpha coverage as the baseline).
-- Integration tests **required** for PRs introducing new controller
+- [ ] Retain the **voting** pre-merge check introduced for Beta and demonstrate
+  zero flakes across multiple release cycles with a representative test count
+  (Alpha coverage as the baseline).
+- [ ] Integration tests **required** for PRs introducing new controller
   logic or modifying existing controller behaviour, per the published
   contribution guidelines.
-- Contributor guide for writing integration tests published in the
+- [ ] Contributor guide for writing integration tests published in the
   KubeVirt developer documentation.
