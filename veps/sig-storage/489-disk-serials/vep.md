@@ -62,6 +62,8 @@ Since LUN serials cannot be set/overriden at the KubeVirt level, this VEP aims t
 - Serial number management for virtual media (CD-ROM, ISO images attached as removable media).
 - Serial number auto-assignment for USB-bus disks (`device: disk`, `bus: usb`).
 - Serial number management for non-disk attachments (USB passthrough, GPU, network interfaces).
+- Adding new default `Disk` entries to volume-only VMs specs so they can receive
+  auto-assigned serials.
 - Enforcement of globally unique serial numbers across a cluster.
 - Guaranteeing stable disk ordering across hot-plug and reboot (serial numbers provide stable identity independent of ordering).
 - Modifying serials that have already been explicitly set by the user.
@@ -111,7 +113,6 @@ upgrade.
 - Hotplug paths that add a disk: declarative hotplug volumes on the VM,
   `VirtualMachineInstance` volume add APIs, and `virtctl addvolume` (including
   when `--serial` is omitted)
-
 
 **Exceptions:** automatic serial assignment should be bypassed if it is expected
 that the newly created VM will be inheriting existing data (including disk serials) from a source VM.
@@ -465,7 +466,7 @@ LUN passthrough disks have no emulated `serial` to copy;
 Since target VM name and/or namespace differs from the source, serials
 that are copied over will no longer match `hash(namespace/targetName:volumeName)`.
 
-### Snapshot, restore and VM clone
+## Snapshot, restore and VM clone
 
 When restoring to a new VM, serials from source VM are already carried over 
 to the target since the resulting VM is a spec copy of the source.
@@ -485,6 +486,17 @@ serial** is (`NewSMBiosSerial`).
 LUN passthrough disks have no emulated `serial` to copy; after restore/clone,
 `VolumeStatus.serial` is filled from the attached host device as usual.
 
+## VirtualMachinePool
+
+When a VirtualMachinePool is updated, each member VM Spec is overwritten
+to match the new pool template. Today only firmware UUID/Serial are kept via
+`preserveVMIdentityFields`. Disk serials must be preserved the same way by
+copying each existing `disks[].serial` from the current VM onto the
+new VM spec (matching on disk/volume name) prior to Update. Without this, any template label/annotation change can inadvertently wipe (user or auto) assigned serials. 
+
+New disks (without serial) introduced by a template change still trigger 
+serial auto-assignment on update.
+
 ## Functional Testing Approach
 
 - Create a new VM with emulated disks and no explicit serials; verify serials
@@ -493,6 +505,9 @@ LUN passthrough disks have no emulated `serial` to copy; after restore/clone,
 - Create a VMI (or VM) with `metadata.generateName` set and `metadata.name`
   empty; verify auto-assign uses the `generateName` prefix and that two
   objects with the same prefix and volume names receive the same serials.
+- VirtualMachinePool: after member VMs receive auto-assigned serials, update
+  the pool template with a label/annotation-only change; verify update preserves each member’s `disks[].serial`. Add a disk via the template;
+  verify only the new disk receives a serial.
 - Upgrade with an existing VM that has unset serials on SATA and SCSI disks;
   verify admission/update does not write serials into those disks and restart
   preserves their existing guest-visible identifiers.
