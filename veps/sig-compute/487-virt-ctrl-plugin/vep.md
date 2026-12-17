@@ -198,7 +198,7 @@ errors prevent Pod creation for the affected VMI.
 
 ### Relationship to VEP 359
 
-[VEP 359](../359-public-pod-render-api/vep.md)'s `ManifestRenderer` remains the
+VEP ([#359](https://github.com/kubevirt/enhancements/issues/359) proposes a `ManifestRenderer` - that still remains the
 Pod-producing interface. `StackRenderer` is an internal extension point within
 `TemplateService`. The offline renderer used by `PodFromVM` and `PodFromVMI`
 leaves the plugin unset and uses the in-tree implementation without RPC.
