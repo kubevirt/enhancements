@@ -15,7 +15,7 @@ extends, see [VEP #143's target releases](../143-monitoring-stack-separation/vep
 
 Items marked with (R) are required *prior to targeting to a milestone / release*.
 
-- [ ] (R) Enhancement issue created, which links to VEP dir in [kubevirt/enhancements] (not the initial VEP PR)
+- [x] (R) Enhancement issue created, which links to VEP dir in [kubevirt/enhancements] (not the initial VEP PR)
 - [x] (R) Alpha target version is explicitly mentioned and approved: tracked by VEP #143
 - [x] (R) Beta target version is explicitly mentioned and approved: tracked by VEP #143
 - [x] (R) GA target version is explicitly mentioned and approved: tracked by VEP #143
@@ -232,8 +232,10 @@ Omitted by design: `vendor_id`, always `1af4` or `1b36` because QEMU hard-codes 
 ### Driver Build Number
 
 A Windows driver version has four unsigned 16-bit decimal components. For virtio-win, the last
-component is the driver build and increases with every build within one virtio-win stream; the
-first three are not needed to order builds. `100.103.104.30200` is build `30200`, and `100.103.104.30201` is newer. A version without
+component is the driver build (`_BUILD_MINOR_VERSION_` in
+[Driver.RHEL.props](https://github.com/virtio-win/kvm-guest-drivers-windows/blob/e9426af2daa37ac160a7e1016492fb7dd129977b/build/Driver.RHEL.props))
+and increases with every build within one virtio-win stream; the first three are not needed to
+order builds. `100.103.104.30200` is build `30200`, and `100.103.104.30201` is newer. A version without
 exactly four 16-bit decimal components has no build number and produces no sample. Build numbers are
 compared only within one device and Windows release.
 
@@ -383,8 +385,15 @@ The collection-side alternatives are in [kubevirt/kubevirt Changes](#rejected-al
 | Fire the alert on `time() - <driver date>` exceeding a threshold | A stable device's current driver can be over a year old, so any threshold produces false positives |
 | Carry the current driver's release date in the mapping and flag anything older | Requires a date maintained per entry |
 | List the current versions per device and flag any version not listed | Flags newer drivers, and drivers that differ only in components that do not order builds |
-| Compare all four version components | 64 bits exceed what a float64 sample holds exactly, so it needs two samples per device and a two-stage comparison, while the last component alone already orders virtio-win builds |
+| Compare all four version components | 64 bits exceed what a float64 sample holds exactly, so it needs two samples per device and a two-stage comparison, while the last component alone already orders virtio-win builds, see [Driver Build Number](#driver-build-number) |
 | Rewrite the recording rule expression from the mapping instead of exposing a reference metric | Makes rule content dynamic and untestable by upstream CI, and reloads the rule group on every edit |
+
+## Does it belong to core KubeVirt?
+
+Only the collection does. virt-launcher is the only component that talks to the guest agent, so one
+more agent category on VEP #143's stats path lands in kubevirt/kubevirt. Everything else lives
+outside core: the metric, the minimum version mapping, the recording rule and the alert in
+kubevirt-observability-controller, and the runbook in kubevirt/monitoring.
 
 ## Scalability
 
@@ -447,7 +456,8 @@ Unit:
 
 - A mapping with an unrecognized schema version, two minimums for one key, or a `driverVersion`
   without a build number is rejected, the previous one retained, and the invalid-config gauge set
-- The build number parser accepts exactly four 16-bit decimal components and returns the last
+- The build number parser accepts exactly four 16-bit decimal components and returns the last; an
+  empty version, like any other malformed one, yields no build number
 - The mapping loader and the metric normalize device identifiers identically, so an entry written in
   the mapping's form matches a device reported in the agent's form
 
