@@ -149,23 +149,17 @@ We achieve this by proposing a new API field called `maxDowntimeMs` which specif
 
 > Note that since users can specify a `maxDowntimeMs` lower than QEMU's default of 300ms, virt-launcher must set QEMU target downtime once at migration start to `min(maxDowntimeMs, 300ms)` so a user-configured cap below **300 ms** is honored during pre-copy.
 
-In **pre-copy only mode with no workload disruptions allowed**, after stall we track **implied downtime** each iteration: `impliedDowntimeMs ≈ remainingBytes / bandwidthBpms`. The switch/abort rules below apply **only at a local minimum**.
+After pre-copy stalls, we track **implied downtime** each iteration: `impliedDowntimeMs ≈ remainingBytes / bandwidthBpms`. When workload disruption is disallowed, the monitor can set QEMU's target downtime to `maxDowntimeMs` once the switchover checks pass. QEMU switches to stop-and-copy when it can meet that target.
 
-**At a local minimum only:**
-- **If** `impliedDowntimeMs <= maxDowntimeMs`: We set QEMU's target downtime to `maxDowntimeMs` ("soft stop-and-copy"). Note that even though we set target downtime to `maxDowntimeMs`, typically we expect the actual downtime to be better due to switching at a local minimum. Nevertheless, since this does not guarantee an immediate switch-over, we further add a timeout for the switchover deadline as follows: `switchOverDeadline = elapsedTime + switchoverTimeout`. If QEMU fails to switchover by this deadline, it aborts.
-- **Else if** `impliedDowntimeMs <= maxDowntimeMs * precopyPossibleFactor`: Same as above. The rationale is we are close enough to our target downtime that it's plausible we can get lucky in a future iteration.
-- **Else**: exceeds `maxDowntimeMs * precopyPossibleFactor` thus the required downtime is hopelessly far from the acceptable `maxDowntimeMs`, so we immediately abort the migration.
+If implied downtime exceeds the configured `maxDowntimeMs` while pre-copy is stalled and `allowWorkloadDisruption` is false, the migration cannot converge. In this case, we emit an event alerting the cluster or workload operator of the stall while pre-copy continues until the migration converges or reaches the completion timeout. A drop in the dirty rate or an increase in bandwidth can still bring downtime within the cap.
 
 > __Bandwidth Note (`bandwidthBpms`)__
 Libvirt’s `bandwidth` in `DomainJobInfo` is effectively a **~100ms** snapshot, so raw values jitter. We smooth with EWMA: `ewmaEstimate ← ewmaAlpha·sample + (1−ewmaAlpha)·ewmaEstimate` (seeded with the first sample).  Here `ewmaAlpha` is the regularization factor that controls how strongly we "smooth" bandwidth samples. See [Wikipedia](https://en.wikipedia.org/wiki/Moving_average) for further details.
 
 `maxDowntimeMs` applies only on the **pre-copy-only, no-workload-disruption** stall path. When `allowWorkloadDisruption = true`, stall-triggered switchover uses QEMU’s maximum allowable downtime instead (as that nearly guarantees a switchover will be triggered).
 
-> __Switchover Timeout (`switchoverTimeout`)__:
-After triggering soft or hard stop-and-copy, `switchOverDeadline` is set to wall-clock `elapsedSeconds + switchoverTimeout` (default **60s**). If switchover does not complete by then, the migration aborts. This is a dedicated knob.
-
-> __Time Bases Note:__ 
-Stall-detection algorithm bookkeeping (outside-window min, stall detection, local-minima checks) uses libvirt job **`TimeElapsed`**. Completion-timeout triggers, switchover deadlines, and other timeout/budget deadline checks use **wall-clock** time from monitor start.
+> __Time Bases Note:__
+Stall-detection algorithm bookkeeping (outside-window min, stall detection, local-minima checks) uses libvirt job **`TimeElapsed`**. Completion-timeout and budget checks use **wall-clock** time from monitor start.
 
 ### Adaptive Capabilities to Workload Phase Shifts
 
@@ -181,7 +175,7 @@ where `maxCompletionTime = completionTimeoutPerGiB × vmSizeGiB`.
 
 This guards stop-and-copy from excessive pause and is most critical for **post-copy**, which cannot be cancelled mid-flight. Low bandwidth inflates `impliedDowntime` and defers switch-over until it recovers.
 
-Notice this is similar to the two-phase model in KubeVirt today: `completionTimeoutPerGiB` sets the base budget (unchanged); 1× forces switch-over with `allowWorkloadDisruption`, deadline doubles, hard abort at 2×. `completionTimeoutFactor` (default **2**) generalizes the hard-coded ×2. The inequality above is evaluated both when deciding a stall-triggered switch-over (`decideAction`) and when the completion-timeout path first fires (`checkCompletionTimeout`).
+Notice this is similar to the two-phase model in KubeVirt today: `completionTimeoutPerGiB` sets the base budget (unchanged); 1× forces switch-over with `allowWorkloadDisruption`, deadline doubles, hard abort at 2×. `completionTimeoutFactor` (default **2**) generalizes the hard-coded ×2. The inequality above is evaluated both for a stall-triggered switchover (`trySwitchover`) and when the completion-timeout path first fires (`checkCompletionTimeout`).
 
 ### Interactions with Auto Converge
 
@@ -200,12 +194,10 @@ During the design discussion, we have made mention of several hyper-parameters t
 
 * `maxDowntimeMs`
 * `stallProgressTimeout`
-* `switchoverTimeout`
 * `completionTimeoutFactor`
 * `completionTimeoutPerGiB`
 * `stallMargin`
 * `ewmaAlpha`
-* `precopyPossibleFactor`
 * `searchLocalMinima`
 * `progressTimeout` (legacy path only — unchanged semantics; see API Changes)
 
@@ -225,7 +217,7 @@ During alpha/beta, stall detection uses **`experimental.stallDetector.stallProgr
 
 At **GA**, **`stallProgressTimeout`** becomes permanent by **repurposing** top-level `progressTimeout`. Pre-existing custom `progressTimeout` values **will be overridden** on upgrade to the new default (**40s** under current design): legacy values are a poor fit for stall-detector semantics and are not preserved.
 
-Other experimental knobs may be promoted to permanent API based on alpha/beta operational experience. Today the only additional candidate worth considering is **`switchoverTimeout`**; the rest are expected to bake in as constants.
+The remaining experimental knobs are expected to be replaced with constants at GA.
 
 #### Feature gate
 
@@ -287,7 +279,7 @@ At each **pre-copy iteration boundary**, the monitor:
 
 1. **Tracks progress** — record the current iteration, expire samples whose elapsed time is at least **`stallProgressTimeout`** in the past, and fold those samples into `outsideWindowMin` (see **Design §Defining Stall**).
 2. **Detects stall** — stalled when `remainingBytes ≥ outsideWindowMin × (1 − stallMargin/100)`.
-3. **Acts on stall** — either evaluate switch-over immediately (`searchLocalMinima = false`) or wait for remaining bytes to dip near the current window minimum.
+3. **Acts on stall** — report when implied downtime exceeds the cap, then evaluate switchover immediately (`searchLocalMinima = false`) or wait for remaining bytes to dip near the current window minimum.
 
 With `searchLocalMinima` enabled, feed samples into a monotonic deque from the first iteration. The deque keeps samples in increasing order of remaining bytes, with the minimum at the front. Expire old samples from the front, remove samples from the back whose remaining bytes are greater than or equal to the current sample's, then append the current sample. The current sample stays in the window at least as long and provides an equal or lower minimum. Keep the FIFO that supplies expired samples to `outsideWindowMin`, since the deque can discard samples before they qualify for the stall check.
 
@@ -334,17 +326,14 @@ nearLocalMinimum(remainingBytes, targetRemainingBytes):
 
 ### Switchover policy
 
-`decideAction(impliedDowntimeMs)` runs on each stalled iteration. It chooses post-copy, dynamic downtime, wait, or abort:
+The iteration loop reports the first estimate above the configured `maxDowntimeMs` when `allowWorkloadDisruption` is false. `trySwitchover(impliedDowntimeMs)` runs only when the local-minimum check passes or is disabled. It evaluates the following actions in order:
 
-| Migration mode | Condition | Action |
-|----------------|-----------|--------|
-| (any) | not at local minimum (`searchLocalMinima`) | Wait; retry on a later iteration |
-| (any) | `impliedDowntimeMs` exceeds remaining time before `(maxCompletionTime × completionTimeoutFactor)` | Wait; retry on a later iteration |
-| Post-copy allowed (`allowPostCopy` + `allowWorkloadDisruption`, non-VFIO) | at local minimum; budget check passes | `MigrateStartPostCopy` |
-| Workload disruption allowed, pre-copy only | at local minimum; budget check passes | `MigrateSetMaxDowntime(QEMU_MAX)`; set `switchOverDeadline` |
-| Pre-copy only, no disruption | `impliedDowntimeMs ≤ maxDowntimeMs` | `MigrateSetMaxDowntime(maxDowntimeMs)`; set `switchOverDeadline` |
-| Pre-copy only, no disruption | `maxDowntimeMs < impliedDowntimeMs ≤ maxDowntimeMs × precopyPossibleFactor` | `MigrateSetMaxDowntime(maxDowntimeMs)`; set `switchOverDeadline` |
-| Pre-copy only, no disruption | `impliedDowntimeMs > maxDowntimeMs × precopyPossibleFactor` | `AbortJob` |
+| Condition | Action |
+|-----------|--------|
+| `impliedDowntimeMs` exceeds the remaining time before `maxCompletionTime × completionTimeoutFactor` | Wait; retry on a later iteration |
+| Post-copy is allowed (`allowPostCopy` and `allowWorkloadDisruption`, non-VFIO) | `MigrateStartPostCopy` |
+| Workload disruption is allowed but post-copy is unavailable | `MigrateSetMaxDowntime(QEMU_MAX)` |
+| Workload disruption is disallowed | `MigrateSetMaxDowntime(maxDowntimeMs)`; |
 
 See **Design §Pre-copy Improvements with Dynamic Downtimes** and **§Switch-over Budget Check** for rationale.
 
@@ -357,11 +346,11 @@ See **Design §Pre-copy Improvements with Dynamic Downtimes** and **§Switch-ove
 
 | Condition | Action |
 |-----------|--------|
-| `allowPostCopy` (non-VFIO) and inequality holds | `MigrateStartPostCopy` |
-| `allowWorkloadDisruption` and inequality holds | `MigrateSetMaxDowntime(QEMU_MAX)`; extend abort deadline to `maxCompletionTime × completionTimeoutFactor`; set `switchOverDeadline = elapsedTime + switchoverTimeout` |
+| `allowPostCopy` and `allowWorkloadDisruption` (non-VFIO), and inequality holds | `MigrateStartPostCopy` |
+| `allowWorkloadDisruption` and inequality holds | `MigrateSetMaxDowntime(QEMU_MAX)`; extend the completion deadline to `maxCompletionTime × completionTimeoutFactor` |
 | Otherwise | `AbortJob` |
 
-If switch-over was already initiated and the deadline still fires, abort. Post-copy is not aborted on completion timeout, same as today.
+Abort if stop-and-copy is still in progress at the completion deadline or if the migration is still unfinished at the extended deadline. Post-copy is not aborted on completion timeout, same as today.
 
 ## API Examples
 
@@ -385,7 +374,7 @@ spec:
       maxDowntimeMs: 900             # accept up to 900ms downtime rather than fail
 ```
 
-Pre-copy-only migration with dynamic downtime — the VM can tolerate up to 5s of pause. If the migration stalls and the **implied** pause from remaining bytes and bandwidth is within 5s, QEMU’s target downtime is adjusted dynamically to allow convergence rather than failing:
+Pre-copy-only migration with dynamic downtime — the VM can tolerate up to 5s of pause. After a stall, the monitor can raise QEMU's downtime target to 5s. If the implied downtime exceeds 5s, the monitor emits an event and pre-copy continues until it converges or times out:
 
 ```yaml
 apiVersion: kubevirt.io/v1
@@ -435,7 +424,6 @@ spec:
   experimental:
     stallDetector:
       stallProgressTimeout: 5
-      switchoverTimeout: 45
       stallMargin: 7
 ```
 
@@ -461,6 +449,8 @@ Outline any alternative designs that have been considered
 7. **Proactive time budgeting** is not strictly an alternate *stall* design, but it was another considered enhancement in this VEP to improve convergence relative to `MaxCompletionTime`: act earlier when implied pause from remaining bytes and bandwidth suggests the migration cannot finish inside the budget (e.g. `estimatedDowntime > maxCompletionTime - elapsedTime`). However, this approach is sensitive to temporary (or longer) drops in the network; meaning a drop in the network can inflate implied pause and fire the logic wrongly; this is especially dangerous for post-copy. Handling that robustly would add **significant complexity** for marginal benefit compared to the core stall work, so **proactive time budgeting is out of scope for now** and may be revisited in a follow-up if needed.
 
 8. **KVM Dirty Ring** was considered as a way to mitigate long phases at iteration boundaries where guest-RAM transfer appears to stall while QEMU synchronizes dirty tracking with KVM. Dirty ring uses per-vCPU ring buffers so dirty pages can be harvested incrementally instead of a single long bitmap sync. This *could* shorten the time QEMU spends idle (i.e. not pushing bytes) and smoothen bandwidth fluctuations in some configurations involving massive VMs (i.e. 1000GB RAM). However, we were advised against this by QEMU engineers since dirty ring has historically been more experimental, and enabling it has other trade-offs such as a perpetual per-vCPU memory overhead and kernel version limitations. It also does not solve sync-delays caused by VFIO devices. Nevertheless, we intend to look further into enabling this feature for massive VMs only in beta.
+
+9. **Aborting pre-copy early when implied downtime is far above the cap** was considered for stalled migrations with `allowWorkloadDisruption: false` and a configured `maxDowntimeMs`. We expect the workload administrator's configuration to allow the migration to converge under normal conditions. An estimate above the cap is therefore an unexpected condition that may be temporary. Emitting an event and continuing pre-copy until the normal completion timeout gives the migration a chance to recover and avoids an arbitrary multiplier for deciding when to abort early.
 
 
 ## Scalability
