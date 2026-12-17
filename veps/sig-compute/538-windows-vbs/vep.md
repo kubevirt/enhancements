@@ -84,9 +84,9 @@ Add optional `FeatureState` fields:
 | --- | --- |
 | `hyperv.vsm` | `hyperv/vsm` |
 | `hyperv.xmmInput` | `hyperv/xmm_input` |
-| `kvm.xmmOutput` | `kvm/xmm_output` |
+| `hyperv.xmmOutput` | `hyperv/xmm_output` |
 
-The proposed output feature is under `kvm`, while VSM and XMM input are
+VSM and both XMM hypercall features are Hyper-V enlightenments and belong
 under `hyperv`. XMM input already has upstream libvirt support; the VSM and
 XMM output mappings remain proposed interfaces.
 
@@ -98,7 +98,7 @@ Upstream references:
 
 The KVM and QEMU RFCs describe ongoing upstream VSM work; they do not establish
 support for the proposed libvirt XML. Upstream libvirt references for VSM and
-XMM output, final XML placement and required component versions remain to be
+XMM output and required component versions remain to be
 confirmed before Alpha.
 
 Omitted fields add no XML. A present feature defaults `enabled` to true; preserve
@@ -210,11 +210,10 @@ spec:
           enabled: true
         xmmInput:
           enabled: true
-        evmcs:
-          enabled: false
-      kvm:
         xmmOutput:
           enabled: true
+        evmcs:
+          enabled: false
 ```
 
 ## Alternatives
