@@ -397,10 +397,9 @@ of which can only remove categories. A category survives to the wire only if eve
    The family is read from the same reported OS id, so a command is not sent to a guest whose OS
    cannot answer it.
 5. **Guest agent version.** `guest-get-devices` is requested only when the reported agent version
-   is 5.2 or newer, parsed from the version string the stats response carries. When the version is
-   not yet known the controller requests `guest-get-host-name`, the cheapest guest command, so the
-   next response carries the version, rather than probing with `guest-get-devices` itself. An agent
-   older than 5.2 is never asked.
+   is 5.2 or newer. `virt-launcher` reads that version locally rather than from the guest, and
+   carries it on every stats response, so it is known before any guest command is issued and an
+   agent older than 5.2 is never asked.
 
 Collection runs on a 30 second interval, at most 10 nodes concurrently, with a 30 second timeout
 per node. Requests for all VMIs on a node are batched into one call to that node's `virt-handler`.
@@ -425,10 +424,6 @@ collects, and the two paths each issue their own agent commands:
 The incremental cost is therefore small, and for `guest-get-users` the new path is an order of
 magnitude slower than the poller it duplicates. For beta the duplication is accepted rather than
 removed, since resolving it means refactoring a path that feeds core VMI status.
-
-For GA the poller should be replaced by this mechanism rather than run alongside it. Its consumers
-can read the agent data caches directly in-process, or go through the `GetVMStats` endpoint,
-leaving one agent collection path in `virt-launcher`. The next section covers what that requires.
 
 #### After beta: replace the agent poller with this mechanism
 
@@ -455,6 +450,11 @@ following must be settled first:
 - **Categories that drive status need background refresh.** The agent data caches are lazy and
   refresh only when read. Status updates are push-driven today, so any category feeding status
   needs its cache kept warm rather than waiting for a scrape.
+- **The request gates need new inputs.** Gate 3 reads `vmi.status.guestOSInfo.id` and gate 5 reads
+  the agent version from the poller's own store, both filled by the poller being removed. Agent
+  presence has to come from something that needs no guest round trip, such as libvirt's agent
+  lifecycle event, with the OS id and the version then read from cached categories. Otherwise the
+  gates that decide whether to issue a guest command end up depending on guest commands.
 
 #### Measurements
 
@@ -492,16 +492,25 @@ warm figures below.
 Every agent command costs roughly 4 to 5 milliseconds when it reaches the guest and
 2 microseconds when served from cache, a factor of about two thousand.
 
-**The rate bound holds.** Thirty requests were issued over thirty seconds for each category,
-well inside every window. Agent round trips were counted by duration, since a cache hit
-returns in microseconds.
+**The rate bound holds.** Thirty requests were issued over thirty seconds for each requested
+category, well inside every window, against a warm cache. Agent round trips were counted by
+duration, since a cache hit returns in microseconds.
 
 | Category | Window | Requests | Agent round trips |
 |---|---|---|---|
-| `guest-get-osinfo` | 5 min | 30 | 0 |
+| `guest-get-host-name` | 5 min | 30 | 0 |
+| `guest-get-timezone` | 5 min | 30 | 0 |
 | `guest-get-fsinfo` | 5 min | 30 | 0 |
 | `guest-get-users` | 1 min | 30 | 0 |
-| `guest-network-get-interfaces` | 5 min | 30 | 0 |
+
+As a control for the counting method, a cold call in the same run, on a category not yet
+requested for that VMI, took 3.978 ms against 1.76 µs for the two cache hits that followed it, so
+a round trip is unambiguous by duration.
+
+This table was re-measured separately from the per-command costs above, on KubeVirt
+`0cd47fe306`, Kubernetes v1.36.7, a three-master three-worker cluster of the same GCP
+`n2-standard-4` with hardware virtualisation, and a Fedora 45 guest of 1GiB running guest agent
+11.1.2.
 
 This is the central safety claim of the design and it is confirmed. Request rate does not
 reach the guest.
@@ -624,8 +633,7 @@ CPU, memory, network and block metrics for a paused or migrating VM. `dirtyRate`
 migration is conservative rather than measured, pending the contention measurements.
 
 Eligibility is decided when the request is built, so a command issued just before a freeze or a
-migration begins is still in flight during it. The contention measurements must therefore start a
-freeze, a thaw and a migration while commands are in flight.
+migration begins is still in flight during it.
 
 ### 3. Recording Rules and Alerts Migration
 
@@ -701,6 +709,16 @@ install the new controller before upgrading to this release.
     uninstall.
   - Perform a rolling upgrade and verify no metric gaps during the transition.
   - Verify gRPC fallback behavior during mixed-version rolling upgrades.
+- **Guest agent collection tests**: eligibility is decided when the request is built, so a
+  command issued just before a freeze or a migration begins is still in flight during it. These
+  cases therefore have to be driven rather than observed in steady state.
+  - Start a freeze, a thaw and a migration while agent commands are in flight, asserting no
+    increase in their duration and no failed or aborted migrations.
+  - Verify a paused, non-running or migrating VMI receives no agent command, and that
+    `domainStats` is still collected for it.
+  - Verify each failure path, a command the guest rejects, a guest with no agent connected, and
+    a connected agent that does not answer, leaves `domainStats` intact and does not re-issue
+    the command on every scrape.
 
 ## Implementation Phases
 
@@ -845,6 +863,8 @@ Refer to https://github.com/kubevirt/community/blob/main/design-proposals/featur
       ([kubevirt/kubevirt#20367](https://github.com/kubevirt/kubevirt/pull/20367), open)
 - [ ] Guest agent collection: the request context is honoured between commands, so an abandoned
       call stops instead of running to completion
+- [ ] Guest agent collection: `GetVMStats` carries the agent version on every response, so no
+      bootstrap command is requested to discover it
 - [ ] Guest agent collection: no agent command against a paused, non-running, migrating or
       frozen VMI, enforced in `virt-launcher` for domain state and in the controller for
       migration and freeze state
