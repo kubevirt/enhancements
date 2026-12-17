@@ -1,9 +1,25 @@
 # VEP #515: Virt-Handler Runtime Plugin
 
+## VEP Status Metadata
+
+### Target releases
+
+- This VEP targets alpha for version: `1.11`
+- This VEP targets beta for version: `1.12`
+- This VEP targets GA for version: `1.13`
+
+### Release Signoff Checklist
+
+Items marked with (R) are required *prior to targeting to a milestone / release*.
+
+- [ ] (R) Enhancement issue created, which links to VEP dir in [kubevirt/enhancements] (not the initial VEP PR)
+- [ ] (R) Target version is explicitly mentioned and approved
+- [ ] (R) Graduation criteria filled
+
 ## Overview
 
 KubeVirt is undergoing an effort to decouple its virtualization-agnostic orchestration logic
-from the underlying virtualization layer, which is covered by [VEP 82](https://github.com/kubevirt/enhancements/pull/311). Although a vast majority of the interaction with the virtualization layer is encapsulated in the `virt-launcher`, the `virt-handler` (being a node-level and a privileged component) is incharge of some operations that depend on the virtualization layer. As of today, the `virt-handler` logic is tightly coupled with the Libvirt/QEMU based virtualization stack. This VEP proposes a plugin framework for allowing cluster-admins (wanting to use alternative virtualization stacks) to provide their own implementations of these virtualization-oriented operations to the virt-handler core out-of-tree.
+from the underlying virtualization layer, which is covered by [VEP 82](https://github.com/kubevirt/enhancements/issue/82). Although a vast majority of the interaction with the virtualization layer is encapsulated in the `virt-launcher`, the `virt-handler` (being a node-level and a privileged component) is incharge of some operations that depend on the virtualization layer. As of today, the `virt-handler` logic is tightly coupled with the Libvirt/QEMU based virtualization stack. This VEP proposes a plugin framework for allowing cluster-admins (wanting to use alternative virtualization stacks) to provide their own implementations of these virtualization-oriented operations to the virt-handler core out-of-tree.
 
 ## Motivation
 
@@ -47,7 +63,7 @@ Missing runtime hooks for an alternate-stack VMI are skipped entirely (with a wa
 
 ## Design
 
-This follow-up to [VEP 82](../82-plugin-virtstack/vep.md) moves
+This follow-up to [#82](https://github.com/kubevirt/enhancements/issues/82) moves
 virtualization-stack-specific node operations by the `virt-handler` behind Structured Plugins' Node Hooks.
 
 ### Deployment and responsibilities
