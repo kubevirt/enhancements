@@ -30,12 +30,14 @@ The primary motivation is to support data that is **implicitly injected into pod
 This limitation creates challenges in several scenarios:
 
 - **Cloud Provider Service Account Tokens**: AWS IAM Roles for Service Accounts (IRSA) injects credentials at `/var/run/secrets/eks.amazonaws.com/serviceaccount` via a mutating webhook, requiring additional webhooks like [irsa-mutation-webhook](https://github.com/kubevirt/irsa-mutation-webhook) to make these available to VMs
-- **Azure Workload Identity**: Azure AD Workload Identity injects a federated identity token at `/var/run/secrets/azure/tokens` via a mutating webhook, requiring the pod to carry the `azure.workload.identity/use: "true"` label and a ServiceAccount annotated with the managed identity's client ID. As with IRSA, there is no way to expose this token to the VM guest without additional custom tooling
+- **Azure Workload Identity**: Azure AD Workload Identity injects a federated identity token under `/var/run/secrets/azure` via a mutating webhook (the exact mount path depends on the webhook version, see [Azure Workload Identity](#azure-workload-identity)), requiring the pod to carry the `azure.workload.identity/use: "true"` label and a ServiceAccount annotated with the managed identity's client ID. As with IRSA, there is no way to expose this token to the VM guest without additional custom tooling
 
 > **Note:** GKE Workload Identity does not require this mechanism. GKE runs a node-level metadata server proxy (a DaemonSet) that intercepts pod requests to the metadata server and transparently exchanges the pod's Kubernetes ServiceAccount identity for GCP credentials. No token file is ever mounted into the pod, so there is nothing for a `containerPath` volume to expose.
 - **Trusted Execution Environments (TEE)**: Confidential computing scenarios often require attestation tokens and runtime-injected secrets that are mounted into pods by platform infrastructure via CSI drivers or init containers
 
 Currently, these scenarios require custom solutions, typically involving mutating webhooks that transform pod specifications or duplicate volume mounts. A general-purpose escape hatch for exposing implicitly-injected pod paths to VMs would eliminate this complexity.
+
+Because the data is injected by systems KubeVirt does not control, the mount path is also not under the user's control. Injectors can and do change their layout between releases: an upgrade can change the depth of the mount or add a per-pod directory, as Azure Workload Identity did in v1.6 (see [the example](#azure-workload-identity-across-webhook-versions)). A VM spec with a fixed `path` stops working when the injector is upgraded, and a running VM can be live migrated to a target pod that was mutated by a newer injector than its source pod. Injectors do keep one thing stable: the environment variable that tells SDKs where the credential file is, such as `AZURE_FEDERATED_TOKEN_FILE`, because changing it would break every application. [`fromEnv`](#selecting-a-mount-by-environment-variable) lets a VM spec follow that variable instead of a fixed path, without KubeVirt hardcoding knowledge of any particular injector.
 
 ## Goals
 
@@ -45,6 +47,8 @@ Currently, these scenarios require custom solutions, typically involving mutatin
 - Eliminate the need for mutating webhooks for common cloud provider identity patterns
 - Maintain consistency with existing KubeVirt volume handling patterns (similar to Secret volumes)
 - Support only filesystem-based access (no disk device exposure)
+- Tolerate injectors whose mount path varies between versions or per pod, without encoding knowledge of specific injectors in KubeVirt
+- Report which pod path was actually shared with the guest
 
 ## Non Goals
 
@@ -53,7 +57,8 @@ Currently, these scenarios require custom solutions, typically involving mutatin
 - **Write Support**: Initial implementation will focus on read-only access. Write support may be considered in future iterations based on user demand and security implications
 - **Disk Device Support**: ContainerPath volumes will only be exposed as filesystems via virtiofs, not as block devices or disk images
 - **Arbitrary Host Path Access**: This feature does not provide access to the host filesystem, only paths within the virt-launcher pod
-- **Automatic Discovery**: Users must explicitly configure ContainerPath volumes; there is no automatic detection or mounting of pod paths
+- **Automatic Discovery**: Users must explicitly configure ContainerPath volumes; there is no automatic detection or mounting of pod paths. `fromEnv` only follows an environment variable the user names, and selects among existing volumeMounts
+- **Injector-Specific Knowledge**: KubeVirt does not ship built-in knowledge of where particular injectors (AWS, Azure, Vault, ...) mount their data. Platform-specific integrations that add containerPath volumes on the user's behalf are out of scope for core KubeVirt
 - **Backwards Compatibility with Legacy Webhook Solutions**: Existing webhook-based solutions will continue to work but are not a primary consideration for this design
 
 ## Definition of Users
@@ -68,6 +73,8 @@ Currently, these scenarios require custom solutions, typically involving mutatin
 - As a platform engineer on Azure, I want my VirtualMachines to seamlessly access Azure services using Workload Identity credentials mounted in the pod
 - As an application developer, I want my VM-based application to use the AWS SDK with IRSA credentials that are automatically mounted at the expected path
 - As a security team member implementing confidential computing, I want to expose attestation tokens and runtime secrets that are injected into my pod to the trusted VM guest
+- As a platform engineer on Azure, I want my VMs to keep receiving Workload Identity tokens when the Azure Workload Identity webhook is upgraded and its mount path changes, including VMs that are live migrated across that upgrade. If the upgrade also changes the token's file name within the mount, I reconfigure the guest application to use the new file name
+- As a VM owner, I want to see which path in the virt-launcher pod was actually shared with my guest, so I can tell whether credentials reached the VM and debug when they did not
 
 ## Repos
 
@@ -93,10 +100,19 @@ A new `ContainerPathVolumeSource` will be added to the KubeVirt API:
 ```go
 type ContainerPathVolumeSource struct {
     // Path is the path within the virt-launcher pod to expose to the VM.
+    // Must start with '/' and must not contain '..' (existing CEL rules).
     // The path must correspond to a volumeMount in the virt-launcher compute container.
     // This ensures only explicitly mounted volumes can be exposed, not arbitrary filesystem paths.
-    // Required
-    Path string `json:"path"`
+    // Exactly one of Path and FromEnv must be set.
+    // +optional
+    Path string `json:"path,omitempty"`
+
+    // FromEnv is the name of an environment variable in the virt-launcher
+    // compute container whose value is the path of a file. The volumeMount
+    // that contains the file is exposed to the VM.
+    // Exactly one of Path and FromEnv must be set.
+    // +optional
+    FromEnv string `json:"fromEnv,omitempty"`
 
     // ReadOnly specifies whether the volume should be mounted read-only
     // Optional, defaults to true
@@ -117,14 +133,35 @@ type VolumeSource struct {
 }
 ```
 
+The VMI's per-volume status reports the path that was shared (see [Resolved Path Status](#resolved-path-status)):
+
+```go
+type VolumeStatus struct {
+    // ... existing fields ...
+
+    // ContainerPathVolume shows information about a containerPath volume
+    // +optional
+    ContainerPathVolume *ContainerPathVolumeStatus `json:"containerPathVolume,omitempty"`
+}
+
+type ContainerPathVolumeStatus struct {
+    // ResolvedPath is the path in the virt-launcher compute container that
+    // was selected to be shared with the guest. Empty when no path could be
+    // resolved. It does not indicate that the guest has mounted the filesystem.
+    // +optional
+    ResolvedPath string `json:"resolvedPath,omitempty"`
+}
+```
+
 ### Implementation Details
 
-1. **VolumeMount Validation**: The virt-controller will validate that the specified path corresponds to a volumeMount in the virt-launcher compute container spec. This is checked at VM creation/update time:
-   - The path is normalized (resolving any `.` or `..` components)
-   - The normalized path must exactly match a volumeMount's mountPath, OR
-   - The normalized path must be a subpath of a volumeMount's mountPath (for nested directories within a mount)
-   - Paths containing `..` components, or symlinks, that would escape the volumeMount boundary are rejected (e.g., `/mnt/secret/../../etc/passwd`)
+1. **VolumeMount Resolution**: Paths are resolved against the volumeMounts of the virt-launcher compute container when the virt-launcher pod is created, because injected mounts do not exist before that:
+   - The path must exactly match a volumeMount's mountPath, OR
+   - The path must be a subpath of a volumeMount's mountPath (for nested directories within a mount). Kubernetes updates Secret, ConfigMap, Projected and DownwardAPI volumes by swapping a symlink, so a shared subdirectory of one of these volumes does not receive updates, and a rotated token never reaches the guest. virt-controller emits a Warning event on the VMI in that case; share the mountPath instead. Subdirectories of EmptyDir volumes are not affected
+   - Paths containing `..` are rejected at admission, and symlinks that would escape the volumeMount boundary are rejected
+   - The volumeMount must not be under a path reserved for KubeVirt's own use (for example `/var/run/kubevirt` and `/var/run/libvirt`)
    - This ensures only explicitly declared volumes can be exposed, providing a clear security boundary
+   - If the path does not resolve, nothing is shared for the volume and the VMI reports `Synchronized=False` with reason `MissingVirtiofsContainers`
 2. **Backing Volume Type Restriction**: The volumeMount referenced by a containerPath volume must be backed by one of a limited set of Kubernetes volume types: `ConfigMap`, `Secret`, `Projected`, `DownwardAPI`, or `EmptyDir`. PVCs and HostPath volumes are explicitly not supported, since these are already addressable via existing KubeVirt volume types or are out of scope for the pod-local, credential/config-oriented use cases this feature targets
 3. **Volume Resolution**: The virt-launcher pod will validate that the specified path exists and is accessible at runtime
 4. **Virtiofs Integration**: The path will be exposed to the VM using the existing virtiofs infrastructure, similar to how Secret volumes are handled
@@ -133,7 +170,30 @@ type VolumeSource struct {
    - Path is an absolute path
    - Volume name is unique within the VM spec
 7. **Security**: Access is limited to volumeMounts backed by the supported volume types in the virt-launcher pod, preventing exposure of arbitrary filesystem paths or host filesystem access
-8. **Feature Gate**: `ContainerPathVolumes` is enabled via `spec.configuration.developerConfiguration.featureGates` on the KubeVirt CR
+8. **Feature Gate**: `ContainerPathVolumes` is enabled via `spec.configuration.developerConfiguration.featureGates` on the KubeVirt CR. It also covers `fromEnv`: it extends containerPath resolution without widening its security boundary, and a separate alpha gate would leave the Azure Workload Identity breakage unfixed by default
+
+### Selecting a Mount by Environment Variable
+
+Some injectors mount their data at a path that changes between versions or contains a per-pod component, but always publish the location in an environment variable for SDKs. `fromEnv` names that variable instead of a path:
+
+- The variable is looked up in the compute container's `env`. Only a literal `value` is used; `valueFrom` and `envFrom` are not read, and values containing `$(` do not resolve. The selection is made from the pod spec alone
+- The value must be an absolute path without `..`. The volumeMount whose mountPath contains it is selected, with the same longest-match rule and eligibility checks as `path` (supported backing volume type, not under a reserved path). A volumeMount that uses `subPath` or `subPathExpr` is not eligible: sharing the backing volume root could expose sibling directories outside the compute mount
+- The whole volumeMount is shared, even when the file is in a subdirectory of it. Sharing only the file's directory would make that directory a subpath, which does not receive updates for Projected volumes
+- If the variable is missing, empty, or does not point into an eligible volumeMount, nothing is shared and the VMI reports `Synchronized=False` with reason `MissingVirtiofsContainers`
+
+The guest sees the file at the same path relative to the mount as in the pod. That relative path is set by the injector and can change between versions (see the [Azure example](#azure-workload-identity-across-webhook-versions)).
+
+### Resolution Against the Final Pod
+
+Other mutating webhooks can add volumeMounts or environment variables after KubeVirt's virt-launcher pod webhook has run, which can change the result of resolution. What is shared must match resolution against the final pod. If a launcher pod shares a path other than the one resolution selects, virt-controller does not start the VM in it and reports `Synchronized=False` with reason `ContainerPathResolutionMismatch`, because that path could hold a different credential than intended. Launcher pods created before this extension continue to work.
+
+### Live Migration
+
+The target pod resolves each volume independently, so with `fromEnv` an injector upgrade can make it share a different mount while the guest keeps the same virtiofs mount tag. File names within that mount depend on the injector (see the [Azure example](#azure-workload-identity-across-webhook-versions)). If the target cannot share a volume that the source shares, or shares a path that does not match resolution, the migration fails and the VM keeps running on the source. The target never shares an empty placeholder to let the migration proceed.
+
+### Resolved Path Status
+
+`status.volumeStatus[].containerPathVolume.resolvedPath` reports the path in the compute container that is shared for each containerPath volume, set with `path` or `fromEnv`. It is empty when nothing is shared, and after a live migration it reflects the target once the target becomes active. It shows what the pod exports, not that an application in the guest can read it.
 
 ### Relationship to Existing Features
 
@@ -190,11 +250,11 @@ spec:
           readOnly: true
 ```
 
-When the virt-launcher pod is created, the EKS Pod Identity Webhook will inject AWS credentials at `/var/run/secrets/eks.amazonaws.com/serviceaccount`, which the ContainerPath volume then exposes to the VM guest.
+When the virt-launcher pod is created, the EKS Pod Identity Webhook will inject AWS credentials at `/var/run/secrets/eks.amazonaws.com/serviceaccount`, which the ContainerPath volume then exposes to the VM guest. The webhook also sets `AWS_WEB_IDENTITY_TOKEN_FILE`, so `fromEnv: AWS_WEB_IDENTITY_TOKEN_FILE` selects the same mount.
 
 ### Azure Workload Identity Example
 
-Azure Workload Identity requires the virt-launcher pod to carry the `azure.workload.identity/use: "true"` label and use a ServiceAccount annotated with the managed identity's client ID. The Azure Workload Identity mutating webhook then injects a federated identity token at `/var/run/secrets/azure/tokens`:
+Azure Workload Identity requires the virt-launcher pod to carry the `azure.workload.identity/use: "true"` label and use a ServiceAccount annotated with the managed identity's client ID. The Azure Workload Identity mutating webhook then injects a federated identity token. With webhook v1.5 and earlier, it is mounted at `/var/run/secrets/azure/tokens`:
 
 ```yaml
 apiVersion: v1
@@ -240,6 +300,30 @@ spec:
 ```
 
 Inside the guest, the application sets `AZURE_FEDERATED_TOKEN_FILE` and `AZURE_CLIENT_ID` to use the exposed token with the Azure SDK.
+
+### Azure Workload Identity Across Webhook Versions
+
+The Azure Workload Identity webhook has mounted its token at three different paths:
+
+| Webhook version | Mount path | Token file within the mount |
+|---|---|---|
+| v1.5 and earlier | `/var/run/secrets/azure/tokens` | `azure-identity-token` |
+| v1.6.0 ([Azure/azure-workload-identity#1720](https://github.com/Azure/azure-workload-identity/pull/1720)) | `/var/run/secrets/azure/wi` | `token/azure-identity-token` |
+| v1.6.1 and later ([Azure/azure-workload-identity#1749](https://github.com/Azure/azure-workload-identity/pull/1749)) | `/var/run/secrets/azure/wi/<hash>`, where `<hash>` is derived from the pod | `token/azure-identity-token` |
+
+Every version sets `AZURE_FEDERATED_TOKEN_FILE` to the token file, so a single volume covers all three layouts:
+
+```yaml
+      volumes:
+      - name: azure-token
+        containerPath:
+          fromEnv: AZURE_FEDERATED_TOKEN_FILE
+          readOnly: true
+```
+
+The volume shares the mount that contains the token: `/var/run/secrets/azure/tokens`, `/var/run/secrets/azure/wi` or `/var/run/secrets/azure/wi/<hash>`. `resolvedPath` shows which one.
+
+`fromEnv` does not hide the change in the token's file name between v1.5 and v1.6. A VM live migrated across that change still receives the token, but a guest application using the old `AZURE_FEDERATED_TOKEN_FILE` must be reconfigured. Migration between v1.6.x versions needs no guest changes.
 
 ### Confidential Computing / TEE Example
 
@@ -360,6 +444,15 @@ Use a sidecar container to copy data to a shared emptyDir volume.
 
 **Conclusion:** Rejected due to operational complexity and staleness issues
 
+### Alternatives for Selecting the Mount
+
+These were considered for following injectors whose mount path varies, not for containerPath volumes as a whole.
+
+- **Glob patterns in `path`, with ordered `fallbackPaths`** (an earlier revision of this update): covers per-pod paths, but needs fallbacks for layouts at different depths, an opt-in `pathType` to keep existing paths literal, and rules for escaping and ambiguous matches. A VM spec still has to anticipate each layout. Rejected in favor of `fromEnv`, which follows the variable injectors keep stable. Glob support can be added later as an opt-in `pathType` if an injector with a varying path and no environment variable needs it
+- **Match by volume name**: not more stable than the path. Azure Workload Identity changed its volume name to a per-pod `azure-workload-identity-reserved-<hash>` in v1.6.1
+- **Share only the directory containing the file named by `fromEnv`**: would give the guest the same file name across Azure versions, but that directory is a subpath of a Projected volume and would not receive token rotations. Rejected
+- **Built-in knowledge of injectors** (for example `source: azure-workload-identity`): KubeVirt would have to track third-party releases. Rejected for core KubeVirt; platform-specific integrations can build on containerPath
+
 ## Scalability
 
 ContainerPath volumes have minimal scalability impact:
@@ -378,17 +471,20 @@ The primary scalability consideration is the number of virtiofs mounts per VM, w
 - Existing VMs without containerPath volumes are unaffected
 - VMs with containerPath volumes require virt-launcher and libvirt components that support the feature
 - Feature gate `ContainerPathVolumes` will guard the functionality during alpha/beta phases
+- `fromEnv` and `status.volumeStatus[].containerPathVolume` are additive and optional. `path` becomes optional, with exactly one of `path` and `fromEnv` required, so existing VM specs are unchanged
 
 **Rollback:**
 - Rolling back to a version without ContainerPath support will cause VMs using this feature to fail validation
 - Existing running VMs will continue to run but cannot be updated
 - Users must remove containerPath volumes from VM specs before rollback to ensure VM lifecycle operations work
+- Rolling back to a version without `fromEnv`: VM specs that use it fail validation, because `path` is required there. Users should replace `fromEnv` with an exact `path` before rolling back
 
 **VM Migration:**
 - Both source and destination pods must support containerPath volumes
 - Behavior depends on the backing volume type of the referenced volumeMount:
   - Secret, ConfigMap, Projected, and DownwardAPI (including ServiceAccount tokens) volumes are re-projected on the target node by Kubernetes, so containerPath volumes backed by these types continue to work transparently after migration
   - EmptyDir volumes are not automatically repopulated on the target node. If an EmptyDir path is populated by a sidecar (e.g., the HashiCorp Vault Agent Injector), the sidecar starts on the target pod and repopulates the data; a plain EmptyDir with no such sidecar will be empty after migration
+- See [Live migration](#live-migration) for target path selection and failure handling.
 
 ## Functional Testing Approach
 
@@ -402,10 +498,19 @@ The primary scalability consideration is the number of virtiofs mounts per VM, w
   - Subpaths within a volumeMount (should be accepted, e.g., `/mnt/secret/token`)
   - Path traversal attempts (should be rejected, e.g., `/mnt/secret/../../etc/passwd`)
 - VolumeMount validation logic
-  - Path normalization and `..` component detection
-  - Validation that normalized path stays within volumeMount boundaries
+  - Rejection of any path containing `..` or not starting with `/`
+  - Validation that the path stays within volumeMount boundaries
 - Volume resolution logic
 - Virtiofs mount configuration generation
+- `fromEnv`
+  - Exactly one of `path` and `fromEnv` is set
+  - Literal `value` only; `valueFrom` and missing or empty variables do not resolve
+  - A value outside any eligible volumeMount, or under a reserved path, does not resolve
+  - A file in a subdirectory of a mount shares the whole mount
+  - A value containing `$(` does not resolve, and a volumeMount with `subPath` or `subPathExpr` is not eligible
+- A mount or environment variable added by a later webhook changes the selection, and a pod whose shared path does not match resolution is not started
+- Warning event for a subpath into a Secret, ConfigMap, Projected or DownwardAPI volume, and none for EmptyDir
+- `resolvedPath` for `path`, subpaths and `fromEnv`
 
 ### Functional Tests
 - VM with single containerPath volume boots successfully
@@ -422,6 +527,11 @@ The primary scalability consideration is the number of virtiofs mounts per VM, w
 - VM migration with containerPath volumes
 - Large directory trees exposed via containerPath
 - Dynamic file updates: Files updated in pod are visible in VM (tests token rotation scenarios)
+- `fromEnv` resolving to a per-pod mount and environment variable injected by a test webhook (simulates Azure Workload Identity v1.6.1); `resolvedPath` reflects the selection
+- A subpath into a Projected volume produces the Warning event
+- Live migration where the source and target pods have different mount paths but the same file layout (simulates an injector upgrade): the guest reads a rotated token through the same file name after migration
+- Live migration where the target cannot resolve a path: the migration fails and the VM keeps running on the source
+- KubeVirt upgrade with a running containerPath VM: the VM stays synchronized and can be live migrated
 
 ### Security Tests
 - Attempt to reference paths that don't correspond to volumeMounts is rejected (e.g., `/etc/passwd`, `/var/log`)
@@ -431,11 +541,13 @@ The primary scalability consideration is the number of virtiofs mounts per VM, w
 - Path traversal attempts to escape a valid volumeMount are rejected:
   - Example: `/mnt/secret/../../etc/passwd` where `/mnt/secret` is a valid volumeMount - should be rejected
   - Example: `/var/run/secrets/eks.amazonaws.com/serviceaccount/../../../etc/passwd` - should be rejected
-  - Validation should detect and block any `..` components that would escape the volumeMount boundary
+  - Any path containing `..` is rejected at admission
+- `fromEnv` cannot reach reserved paths: a variable pointing under `/var/run/kubevirt` or another reserved volumeMount does not resolve
 
 ## Implementation History
 
 - 2026-02-24: [kubevirt/kubevirt#16662](https://github.com/kubevirt/kubevirt/pull/16662) merged, implementing ContainerPath volumes behind the `ContainerPathVolumes` feature gate (alpha, v1.8)
+- 2026-12-04: VEP updated with `fromEnv` under the existing `ContainerPathVolumes` feature gate, and with `resolvedPath` in VMI volume status, motivated by Azure Workload Identity changing its token mount path in v1.6.0 and v1.6.1
 
 ## Graduation Requirements
 
@@ -463,6 +575,22 @@ The primary scalability consideration is the number of virtiofs mounts per VM, w
 - [x] User documentation with real-world examples for AWS IRSA and Azure Workload Identity scenarios
 - [x] At least 2 releases of alpha testing with user feedback incorporated
 - [ ] (Optional) Community validation of IRSA/Workload Identity patterns by users with cloud provider access
+- [ ] `status.volumeStatus[].containerPathVolume.resolvedPath` reported for containerPath volumes
+
+### fromEnv (v1.11)
+
+`fromEnv` is added to the beta feature under the existing gate. Before it ships:
+
+- [ ] `fromEnv` and its validation
+- [ ] Resolution against the final pod
+- [ ] Warning event for subpaths into volumes that do not receive updates
+- [ ] Unit and functional tests for `fromEnv`, and live migration across a layout change
+- [ ] User documentation, including the Azure Workload Identity example
+
+Before GA:
+
+- [ ] At least one release with `fromEnv` available, with user feedback incorporated
+- [ ] (Optional) Validation against a real Azure Workload Identity upgrade (v1.5 to v1.6.x) by users with cloud provider access
 
 ### GA
 
@@ -482,7 +610,7 @@ The primary security control is that **ContainerPath volumes can only reference 
 
 1. **Clear Security Boundary**: Only explicitly declared volumes in the pod spec can be exposed. No arbitrary filesystem paths, no accidental exposure of sensitive system paths
 2. **Self-Documenting**: Security reviewers can look at the volumeMounts list to understand what data could potentially be exposed to VMs
-3. **Simplified Path Traversal Validation**: Path validation only needs to ensure paths stay within volumeMount boundaries. Paths are normalized and checked to prevent escape attempts (e.g., `/mnt/secret/../../etc/passwd`)
+3. **Simplified Path Traversal Validation**: Path validation only needs to ensure paths stay within volumeMount boundaries. Paths containing `..` are rejected at admission, which prevents escape attempts (e.g., `/mnt/secret/../../etc/passwd`)
 4. **Aligns with Kubernetes Principles**: Everything is volumes, following standard Kubernetes resource patterns
 5. **Reduced Attack Surface**: Attackers cannot attempt to expose arbitrary paths like `/var/log`, `/etc`, or other non-volume directories
 
@@ -493,8 +621,18 @@ ContainerPath volumes have additional restrictions:
 1. **Pod-Scoped Only**: Paths are resolved within the virt-launcher pod container, not the host
 2. **Absolute Paths Required**: Relative paths are rejected to prevent confusion
 3. **VolumeMount Validation**: Paths must correspond to a volumeMount in the compute container (exact match or subpath), and that volumeMount must be backed by one of the supported volume types (ConfigMap, Secret, Projected, DownwardAPI, EmptyDir)
-4. **Path Traversal Prevention**: Paths are normalized to resolve `.` and `..` components, and the normalized path must remain within the volumeMount boundary. Attempts to escape via `..` components or symlinks are rejected (e.g., `/mnt/secret/../../etc/passwd` is invalid even if `/mnt/secret` is a valid volumeMount)
+4. **Path Traversal Prevention**: Paths containing `..` are rejected at admission, and the path must remain within the volumeMount boundary. Attempts to escape via `..` or symlinks are rejected (e.g., `/mnt/secret/../../etc/passwd` is invalid even if `/mnt/secret` is a valid volumeMount)
 5. **Coarse-Grained Exposure**: A containerPath volume exposes **all files** under the referenced path to the guest, not individual files. Cluster administrators should use RBAC and admission policy to control which ServiceAccounts and identities are paired with which VMs, since anything mounted under the exposed path becomes visible to the guest
+6. **Reserved Paths**: Paths used by KubeVirt itself (for example `/var/run/kubevirt`, `/var/run/libvirt` and their `/run` equivalents) cannot be exposed. The check is applied both to the path in the spec and to the volumeMount it resolves to
+
+### fromEnv
+
+`fromEnv` does not widen the security boundary:
+
+- The variable only chooses among the compute container's volumeMounts, and the selected mount passes the same checks as `path`, including the reserved-path check
+- Only a literal `value` is used, so KubeVirt does not read ConfigMaps, Secrets or other objects to resolve a path
+- The whole mount is shared, which can include files other than the one the variable names. Injectors create these mounts for the credential, so this matches what an exact `path` to the mount would share
+- What is shared must match resolution against the final pod
 
 ### Read-Only Default
 
@@ -552,14 +690,14 @@ If write support is added in the future, additional protections will be required
 3. When such a pod is created, the **Azure Workload Identity mutating webhook** intercepts pod creation
 4. The webhook automatically injects into the pod:
    - Environment variables: `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_FEDERATED_TOKEN_FILE`
-   - A projected volume mounted at `/var/run/secrets/azure/tokens` containing a federated identity token
+   - A projected volume containing a federated identity token. Its location depends on the webhook version (see [the version table](#azure-workload-identity-across-webhook-versions)); `AZURE_FEDERATED_TOKEN_FILE` always points at it, so `fromEnv` follows it and a fixed `path` does not
 5. Azure SDKs automatically detect these environment variables and exchange the token for an Azure AD access token
 
 **Current Problem**: The webhook injects credentials into the virt-launcher pod, but the VM guest has no visibility into the environment variables or the mounted token directory, so applications running in VMs cannot authenticate to Azure services without custom tooling.
 
 **Solution with ContainerPath**:
-1. The virt-launcher pod gets a federated identity token injected at `/var/run/secrets/azure/tokens`
-2. A ContainerPath volume exposes this path to the VM guest via virtiofs
+1. The virt-launcher pod gets a federated identity token injected by the webhook
+2. A ContainerPath volume exposes the token directory to the VM guest via virtiofs. `fromEnv: AZURE_FEDERATED_TOKEN_FILE` keeps it available across webhook upgrades (see [the example](#azure-workload-identity-across-webhook-versions))
 3. Applications in the VM can read the token from the mounted filesystem, and set `AZURE_FEDERATED_TOKEN_FILE` and `AZURE_CLIENT_ID` to use it with the Azure SDK
 
 **Benefit**: Removes need for custom mutating webhooks, simplifies deployment, and provides a declarative configuration
@@ -604,8 +742,11 @@ A: No. ContainerPath volumes can **only reference paths that correspond to volum
 **Q: Can this access the host filesystem?**
 A: No. Paths are resolved within the virt-launcher pod container filesystem only, and must correspond to volumeMounts.
 
-**Q: What happens if the path doesn't exist or doesn't correspond to a volumeMount?**
-A: VM creation/update will fail with a validation error indicating the path does not correspond to a valid volumeMount.
+**Q: What happens if the path doesn't correspond to a volumeMount?**
+A: Paths are resolved when the virt-launcher pod is created, because injected mounts do not exist before that. If no entry resolves, nothing is shared, the VMI reports `Synchronized=False` with reason `MissingVirtiofsContainers`, and `resolvedPath` is empty. Static problems, such as a relative or reserved path, are rejected at admission.
+
+**Q: How do I know which path was shared?**
+A: `status.volumeStatus[].containerPathVolume.resolvedPath` on the VMI.
 
 **Q: Can I use this for large data directories?**
 A: While technically possible, ContainerPath is optimized for small configuration and credential files. For large datasets, use dedicated volume types (PVC, DataVolume, etc.).
@@ -620,4 +761,7 @@ A: Initial implementation is read-only. Write support may be added in future ver
 A: HostPath volumes (if supported) would access the node's host filesystem. ContainerPath accesses the pod's container filesystem. This is a critical security distinction.
 
 **Q: Can I use environment variable expansion in the path?**
-A: No. The path must be a literal string. Environment variable expansion would add complexity and potential security issues.
+A: No. To follow a location that an injector publishes in an environment variable, use `fromEnv` instead of `path`.
+
+**Q: Why doesn't a rotated token reach my guest?**
+A: Check whether `path` points at a subdirectory of a Secret, ConfigMap, Projected or DownwardAPI volume. Kubernetes does not update subpaths of these volumes; virt-controller emits a Warning event in that case. Point `path` at the mountPath, or use `fromEnv`, which always shares the whole mount.
