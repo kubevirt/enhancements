@@ -5,6 +5,9 @@ reviews:
   request_changes_workflow: false
   auto_review:
     enabled: false
+  path_instructions:
+    - path: "veps/sig-observability/**"
+      instructions: "See docs/sig-observability/observability-guidelines.md."
   tools:
     trufflehog:
       enabled: true
@@ -21,3 +24,9 @@ knowledge_base:
         applyTo: "veps/**"
       - files: docs/feature-lifecycle.md
         applyTo: "veps/**"
+  linked_repositories:
+    - repository: "kubevirt/kubevirt-observability-controller"
+      instructions: >
+        Owns KubeVirt Prometheus metrics, recording rules, and alerts.
+        Search it for existing or duplicate definitions when a VEP
+        proposes new observability artifacts.
