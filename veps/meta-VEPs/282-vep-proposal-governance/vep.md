@@ -142,23 +142,20 @@ adapted for its GitHub-native toolchain.
 
 ### Proposal Governance States
 
-A VEP document can be in exactly one of seven states at any time:
+A VEP document starts in one of six governance states (an optional `provisional` pre-merge/early-design state is deferred to follow-up discussion in [#565](https://github.com/kubevirt/enhancements/pull/565); see [Open Discussion](#bar-for-merging-a-vep-in-provisional-state)):
 
 ```
-         [PR opened]
-              │
-              ▼
-        provisional ──────────────────────────────► withdrawn
-              │                                    (author decides)
-              │  SIG approvers merge VEP PR
-              │  before VEP Freeze
-              ▼
-        implementable ────────────────────────────► deferred
-              │                                    (no active progress)
-              │  Feature reaches GA
-              ▼
-        implemented
+         [PR merged before VEP Freeze]
+                      │
+                      ▼
+                implementable ────────────────────► deferred
+                      │                            (no active progress)
+                      │  Feature reaches GA
+                      ▼
+                 implemented
 
+   (at any point) ──────────────────────────────► withdrawn
+                                                  (author decides)
    (at any point) ──────────────────────────────► rejected
                                                   (SIG + author agree)
    (when superseded) ───────────────────────────► replaced
@@ -166,7 +163,6 @@ A VEP document can be in exactly one of seven states at any time:
 
 | State | Meaning | Who sets it | Required by |
 |---|---|---|---|
-| `provisional` | VEP is open for design discussion | Author, at PR open | PR creation |
 | `implementable` | Design approved; VEP is tracked for a release | SIG approvers, at PR merge | VEP Freeze |
 | `implemented` | Feature has reached GA; VEP is complete | Author + SIG | After GA code merges |
 | `deferred` | Not actively progressing; removed from release tracking | SIG | Any time |
@@ -175,20 +171,17 @@ A VEP document can be in exactly one of seven states at any time:
 | `replaced` | Superseded by another VEP | Author of replacement | At replacement VEP merge |
 
 **Front matter as single source of truth**: The VEP front matter is the authoritative record
-of status and metadata. All status transitions — especially `provisional → implementable` —
-MUST be done by updating the front matter via a PR. The GitHub Projects board, tracking
-issue, and any CI tooling derive their view from the front matter. The new states align with
-existing board terminology: `provisional` ≈ "proposed for consideration",
-`implementable` ≈ "tracked".
+of status and metadata. All status transitions MUST be done by updating the front matter via
+a PR. The GitHub Projects board, tracking issue, and any CI tooling derive their view from
+the front matter (`implementable` aligns with "tracked" on the release board).
 
-The transition from `provisional` to `implementable` is the **critical gate**. It requires
-that:
+Merging a VEP as `implementable` is the **critical gate**. It requires that:
 
 1. Named reviewers and approvers are listed in the front matter (no `TBD` entries) —
    this is the formal signal that the project has the **capacity and commitment** to work
    on this VEP during the targeted release. Without named people who have agreed to take
    responsibility, a VEP should not target a release, regardless of its technical merit.
-2. A target milestone is set in the front matter.
+2. A target milestone for the current `stage` is set in the front matter.
 3. The merge happens before the VEP Freeze for that release.
 
 ### VEP Front Matter
@@ -201,48 +194,49 @@ Proposed schema:
 
 ```yaml
 ---
-title: Short descriptive title
+title: Your short, descriptive title
 vep-number: NNNN          # equals the tracking issue number; set on issue creation
-creation-date: "YYYY-MM-DD"
-status: provisional       # one of the seven states above
+creation-date: "YYYY-MM-DD"   # date the VEP document was first drafted
+status: implementable     # implementable | implemented |
+                          # deferred | rejected | withdrawn | replaced
 
 authors:
   - "@github-handle"
 
-owning-sig: sig-compute   # sig-compute | sig-network | sig-storage
+owning-sig: sig-awesome   # sig-compute | sig-network | sig-storage
 participating-sigs: []    # other SIGs that must LGTM before merge
 
 reviewers:
-  - TBD                   # replaced by real handles after SIG triage;
-                          # no TBD allowed when transitioning to implementable
+  - "@github-handle"      # reviewers assigned after SIG triage
 approvers:
-  - TBD                   # SIG chairs/leads who commit to approving the design;
-                          # no TBD allowed when transitioning to implementable
+  - "@github-handle"      # SIG chairs/leads who commit to approving the design
 
-feature-gate: FeatureName # omit field only if VEP body contains explicit opt-out justification
-stage: alpha              # alpha | beta | ga — current implementation stage
-milestone:
+feature-gate: FeatureName # empty value ("") only if VEP body contains explicit opt-out justification
+stage: alpha              # alpha | beta | ga — current target stage (bumped via VEP PR on graduation)
+milestone:                # target releases (planned intent, not pre-approval); update if a target slips
   alpha: "v1.x"
-  beta: "v1.x"            # omit until planned
-  ga: "v1.x"              # omit until planned
+  beta: "v1.x"            # omit this entry until planned; planning ahead is preferred
+  ga: "v1.x"              # omit this entry until planned; planning ahead is preferred
 
-replaces: ""              # VEP number this supersedes, if any
-superseded-by: ""         # VEP number that supersedes this, if any
+replaces: []              # VEP numbers this supersedes, if any
+superseded-by: []         # VEP numbers that supersede this, if any
 ---
 ```
 
 Field rules enforced by CI:
 
-| Field | `provisional` | `implementable` |
-|---|---|---|
-| `vep-number` | required | required |
-| `reviewers` | `TBD` allowed | no `TBD` — commitment required |
-| `approvers` | `TBD` allowed | no `TBD` — commitment required |
-| `milestone.alpha` | optional | required |
-| `feature-gate` | required (or opt-out justification in body) | required |
+| Field | Rule |
+|---|---|
+| `vep-number` | required; positive integer matching an issue in `kubevirt/enhancements` |
+| `reviewers` | required; real handles (no `TBD` when `status: implementable`) |
+| `approvers` | required; real handles (no `TBD` when `status: implementable`) |
+| `stage` | required when `status: implementable` (meta-VEPs exempt) |
+| `milestone.<stage>` | required for the current `stage` (meta-VEPs exempt) |
+| `feature-gate` | key always required; empty string (`""`) allowed only for meta-VEPs or with explicit opt-out justification in body |
+| `superseded-by` | non-empty list required when `status: replaced` |
 
-Meta-VEPs (which live under `veps/meta-VEPs/`) are exempt from the `feature-gate`
-and `stage` fields, as they describe process changes rather than features.
+Meta-VEPs (which live under `veps/meta-VEPs/`) set `feature-gate: ""` and are exempt from
+the `stage` and `milestone` fields, as they describe process changes rather than features.
 
 ### SIG OWNERS Files
 
@@ -275,33 +269,36 @@ two purposes:
 - **Discoverability**: makes VEP PRs distinguishable from other PRs (process changes,
   tooling fixes, migrations) in GitHub list views, project boards, and search filters.
   SIGs can filter by `kind/vep` to see only active proposals without noise.
-- **Automation hook**: the front matter validator GitHub Action (see below) applies this
-  label automatically on any PR that touches `veps/**/*.md` and contains a valid front
-  matter block, so authors do not need to apply it manually.
+- **Automatic labeling**: a top-level `veps/OWNERS` file with `labels: [kind/vep]`
+  causes Prow's `owners-label` plugin (already enabled for this repository) to apply
+  `kind/vep` automatically on any PR touching files under `veps/`, so authors do not
+  need to apply it manually.
 
 The label is registered in `kubevirt/project-infra` (the Prow label configuration) and
-applied via the Prow `label` plugin using the `/kind vep` command, or automatically by CI.
+can also be applied via the Prow `label` plugin using the `/kind vep` command.
 
 ### CI Enforcement (GitHub Actions)
 
-Three GitHub Actions enforce the governance model:
+Three GitHub Actions enforce the governance model (rolled out in two phases; see
+[Phased Rollout](#phased-rollout)):
 
 **Action 1 — Front Matter Validator** (`.github/workflows/validate-vep.yaml`):
 Triggered on every PR touching `veps/**/*.md`. Checks:
 - Front matter is present and valid YAML
 - All required fields exist and have valid values
-- `status` is one of the seven valid states
+- `status` is one of the valid governance states
 - Status transition from the base branch is valid (no skipped states, no revival from
   terminal states)
-- If `status: implementable`: no `TBD` in `reviewers` or `approvers`; `milestone.alpha` set
-- If `status: replaced`: `superseded-by` is non-empty
+- If `status: implementable`: no `TBD` in `reviewers` or `approvers`; `stage` and
+  `milestone.<stage>` are set (meta-VEPs exempt)
+- If `status: replaced`: `superseded-by` list is non-empty
 
 Posts a single structured comment summarising each check as pass/fail, with fix
 instructions. Replaces the previous comment on re-run to avoid spam.
 
 **Action 2 — VEP Freeze Enforcer** (`.github/workflows/enforce-vep-freeze.yaml`):
 Triggered on every PR touching `veps/**/*.md`. When a PR sets `status: implementable`
-and names a `milestone.alpha`:
+and names a target release in `milestone.<stage>`:
 - Fetches `https://raw.githubusercontent.com/kubevirt/sig-release/main/releases/v{X}/schedule.yaml`
 - Locates the entry whose `what` field contains `"VEP Freeze"`, extracts its `when` date
 - If today ≥ freeze date: blocks merge with a comment explaining the freeze and the
@@ -335,7 +332,7 @@ and tooling.
 can apply the documented requirements — for example:
 - Validate front matter fields and flag missing or invalid values proactively
 - Warn on invalid state transitions and check pre-conditions before suggesting changes
-- Suggest reviewers from the relevant SIG OWNERS file when `reviewers: [TBD]`
+- Suggest reviewers from the relevant SIG OWNERS file when `reviewers` is unassigned or still a placeholder
 - Fetch the current release schedule from `kubevirt/sig-release` and warn when a
   VEP Freeze is approaching for the targeted milestone
 - Remind authors to keep the tracking issue's proposal status in sync with the front matter
@@ -347,10 +344,28 @@ done by SIG chairs after the tooling and template land:
 
 1. Add front matter to each `vep.md`, with SIG chairs determining the correct `status:`
    (`implementable` for actively tracked VEPs, `implemented` for GA features,
-   `provisional` for proposals still under discussion).
+   `deferred` / `withdrawn` as appropriate).
 2. Single-file VEPs (e.g. `veps/sig-network/decouple-nad.md`) are converted to
    the directory format (`veps/sig-network/decouple-nad/vep.md`) for consistency
    and so that blunderbuss can resolve the correct OWNERS file.
+
+### Phased Rollout
+
+To land VEP-282 incrementally with small, easy-to-review PRs, rollout is split into two phases:
+
+- **Phase 1 — Metadata format**: land the VEP template front matter schema + SIG OWNERS
+  reviewers (WI-1, WI-2), the `kind/vep` label via `veps/OWNERS` (WI-3), the improved
+  tracking issue template (WI-5), the governance documentation (WI-6), and a format-only
+  front matter validator (present, valid YAML, required fields, valid enum values; warns
+  only on unmigrated VEPs). Workflow rules remain enforced manually by SIG approvers.
+- **Phase 2 — Workflow enforcement**: add workflow checks to the front matter validator
+  (status transitions, real reviewers/approvers once `implementable`, stage-driven
+  milestone rules, `vep-number` matching an existing issue), enable the VEP Freeze
+  enforcer (WI-4), and complete the migration of existing VEPs (WI-7).
+
+Re-introducing the optional `provisional` governance state is negotiated separately as a
+follow-up ([#565](https://github.com/kubevirt/enhancements/pull/565)) so it does not block
+Phase 1.
 
 ### Work Item Summary
 
@@ -413,7 +428,7 @@ and its processes.
 The front matter block is additive — existing `vep.md` files without front matter remain
 valid markdown and are not broken by this change. CI validation is introduced gradually:
 the validator initially warns on existing VEPs and only enforces on new PRs, to allow
-the migration (WI-6) to complete without blocking ongoing work.
+the migration (WI-7) to complete without blocking ongoing work.
 
 ## Functional Testing Approach
 
@@ -436,11 +451,16 @@ This meta-VEP is considered complete when:
 - [ ] At least one full release cycle has operated under the new governance model
       (i.e. VEPs for a release were tracked with front matter, assigned reviewers/approvers,
       and the freeze enforcer ran without false positives)
-- [ ] Migration (WI-6) is complete for all active VEPs
+- [ ] Migration (WI-7) is complete for all active VEPs
 
 ## Open Discussion
 
 ### Bar for merging a VEP in `provisional` state
+
+> **Status:** `provisional` was removed from the initial template PR
+> ([#474](https://github.com/kubevirt/enhancements/pull/474)) to unblock landing the front
+> matter schema first; re-introducing it is tracked separately in
+> [#565](https://github.com/kubevirt/enhancements/pull/565).
 
 The `provisional → implementable` flow implies **two separate merge events**, not one:
 
