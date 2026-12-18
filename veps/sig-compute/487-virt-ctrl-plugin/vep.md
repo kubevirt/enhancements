@@ -45,7 +45,7 @@ Examples of stack-specific behavior include:
 - selecting nodes by machine type, CPU model, firmware, or stack capability;
 
 A stack-rendering RPC lets alternate stacks supply these parts while reusing
-KubeVirt's storage, resource allocation, and Pod orchestration.
+KubeVirt's generic storage, resource allocation and orchestration related fields.
 
 ## Goals
 
@@ -121,7 +121,7 @@ The rendering of the Virt-Launcher Pod from the VMI and cluster configuration ha
    virtualization stack. CPU architecture, firmware, and the stack's node
    capabilities also affect these choices. During migration, the stack
    determines the CPU compatibility requirements of the target.
-2. **KubeVirt-level Pod rendering.** Guest storage, cloud-init and secret mounts,
+2. **KubeVirt-level Gneeric Pod rendering.** Guest storage, cloud-init and secret mounts,
    user hook sidecars, resource allocation, and DRA integration belong to
    KubeVirt. KubeVirt also owns Pod identity, common scheduling and security
    policy, and migration orchestration.
@@ -131,7 +131,7 @@ Today, the VMI controller in `watch/vmi/lifecycle.go` calls
 `RenderLaunchManifestNoVm` for a temporary storage-provisioning Pod.
 The migration controller's `createTargetPod` calls `RenderMigrationManifest`
 with the VMI, migration, and source Pod. All 3 entry points use the private
-`renderLaunchManifest` function to build the Pod. `createTargetPod` then adds
+`renderLaunchManifest` function in `TemplateService` to build the Pod. `createTargetPod` then adds
 migration-specific metadata, scheduling constraints, and SELinux settings
 before creating the target Pod.
 
@@ -153,8 +153,8 @@ Each entrypoint function internally calls the 2 proposed rendering stages `rende
 
 `renderStack` invokes the selected stack renderer. A configured plugin runs as
 an RPC service and returns `StackRenderResult`. When no plugin is configured,
-the in-tree renderer selected by the current hypervisor configuration returns
-the same result type. Both use the same final Pod assembly.
+the in-tree renderer selected by the current hypervisor configuration (i.e., Libvirt/QEMU/KVM or Libvirt/QEMU/MSHV) returns
+the same result type. Both go through the same final Pod assembly stage.
 
 ```mermaid
 flowchart TB
@@ -180,7 +180,7 @@ flowchart TB
     Controller -->|"create Pod"| API
 ```
 
-The stack-rendering interface is stored on `TemplateService`:
+The stack-rendering interface is defined in `TemplateService`:
 
 ```go
 type StackRenderer interface {
@@ -286,10 +286,7 @@ spec:
 
 ### Renderer Selection
 
-The mechanism by which the selected virtualization stack is recorded on a VMI
-is defined by the parent VEP. Once a stack is selected,
-`virt-controller` resolves exactly one `VirtualizationStackPlugin` and its
-renderer.
+The mechanism by which a certain alternate virtualization stack is selected for a cluster is defined by the parent VEP. If a custom virt-stack is registered via the `VirtualizationStackPlugin` CR, and has declared a rendering plugin, `virt-controller` resolves calls its defined renderer.
 
 The selection is stable for the lifetime of a launcher Pod. Reconciliation may
 re-render before Pod creation, but it must not mutate an already-created
