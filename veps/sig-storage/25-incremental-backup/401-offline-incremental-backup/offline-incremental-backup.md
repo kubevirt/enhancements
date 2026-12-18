@@ -5,7 +5,7 @@
 ### Target releases
 
 - This VEP targets alpha for version: v1.10
-- This VEP targets beta for version: TBD
+- This VEP targets beta for version: v1.11
 - This VEP targets GA for version: TBD
 
 ### Release Signoff Checklist
@@ -30,10 +30,10 @@ oVirt solves this using direct `qemu-nbd --bitmap` manipulation, but its design 
 - Enable incremental backups for stopped VMs using persisted QCOW2 dirty bitmaps.
 - Prevent data corruption from VM start/delete/migration during backup.
 - Fall back to full backup if no checkpoint is available.
+- Back up VMs and disks with no CBT state without starting the VM.
 
 ## Non Goals
 
-- RAW disk format support (dirty bitmaps are QCOW2-specific).
 - Automatic VM stop/start orchestration.
 
 ## Definition of Users
@@ -47,6 +47,7 @@ oVirt solves this using direct `qemu-nbd --bitmap` manipulation, but its design 
 * As a KubeVirt user, I want to back up my stopped VM incrementally so that I avoid full copies during maintenance windows.
 * As a KubeVirt admin managing many VMs, I want incremental backups of stopped VMs so that I reduce nightly backup time and storage consumption.
 * As a backup vendor, I want to use the same VirtualMachineBackup API for both online and offline incremental backups.
+* As a backup vendor, my backup policies run on every VM whether it is running or not. I want the offline backup of a VM without CBT state (never started, never run with CBT, or with a disk added while stopped) to succeed with a full backup instead of failing.
 
 ## Repos
 
@@ -56,49 +57,49 @@ oVirt solves this using direct `qemu-nbd --bitmap` manipulation, but its design 
 
 ### Overview
 
-When an offline backup is requested, the backup controller verifies the VM is stopped and that no stale virt-launcher pods remain. A pod is stale if it carries the `kubevirt.io/domain` label matching the source VM and is not in a terminal phase (`Succeeded` or `Failed`). A stale pod or an in-progress backup for the same VM fails the request immediately.
+When an offline backup is requested, the backup controller holds the VM (see "VM start prevention") and waits until no virt-launcher pod of the VM is running. If the VM cannot be held, for example because another backup holds it, the backup waits instead of failing.
 
-Once validated, the backup controller creates a VirtualMachineExport. The export controller starts a pod that mounts the state PVC and all data volumes read-write, discovers the QCOW2 overlay chain, validates existing bitmaps, creates a new bitmap on each disk, and starts `qemu-nbd` per disk. In pull mode, the pod serves dirty extents and raw data over HTTP. In push mode, the pod writes sparse QCOW2 images to the target PVC.
+Once validated, the backup controller creates a VirtualMachineExport. The export controller starts a pod that mounts the state PVC and all data volumes read-write. An init container first checks, per volume, whether the base bitmap is usable. The pod then creates the new bitmap on each disk and starts `qemu-nbd` per disk. In pull mode, the pod serves dirty extents and raw data over HTTP. In push mode, the pod writes sparse QCOW2 images to the target PVC.
 
 Bitmap creation on disk and tracker advancement are independent operations that occur at different points in the lifecycle. The full sequence is described in "Checkpoint and bitmap management." The backup controller deletes the export pod as soon as the backup reaches a terminal state to release PVC mounts.
 
-The absence of a VMI for the source VM triggers offline mode automatically.
+The absence of a VMI for the source VM triggers offline mode automatically, when the `OfflineIncrementalBackup` feature gate is enabled.
+
+### Eligible volumes
+
+As with online incremental backup, only writable, non-shareable PVC and DataVolume disks are backed up. CD-ROM, LUN, read-only and shareable disks are excluded.
 
 ### VM start prevention & Deletion handling
 
-Before creating a virt-launcher pod, the VMI controller looks up VMBackup/VMBackupTracker CRs in the namespace. When a CR references the same VM, indicates offline mode, and has the `Progressing` condition set, the controller sets a `BackupInProgress` condition on the VMI and returns without creating the pod. The VMI remains `Pending` until the backup CR is no longer progressing. This is the same gating mechanism used for migration.
+The backup controller holds the VM by setting `vm.status.backupInProgress` to the backup name. While it is set, the VM controller delays the VM start without creating a VMI, the same way as for snapshot and restore. The hold is released after the backup reaches a terminal state and the export pod is gone. In push mode the gate clears once the export pod finishes writing. In pull mode it clears once the vendor deletes the backup CR.
 
-VMI creation during offline backup is progressing is gated the same way in both modes. Virt-launcher creation is delayed until the backup reaches a terminal state. In push mode the gate clears once the export pod finishes writing. In pull mode it clears once the vendor deletes the backup CR.
-
-Deletion of the source VM during the backup causes the export pod to be deleted and the backup to be marked `Failed` with reason `VMDeleted`.
+Deletion of the source VM during the backup marks the backup `Failed` with reason `SourceLost`.
 
 ### NBD setup (export pod)
 
-The export pod mounts the state PVC and all VM data volumes read-write, plus an emptyDir at `/sockets` for NBD Unix sockets. The volumes must be mounted at the same paths used by virt-launcher; `qemu-nbd` fails to open an overlay if its data-file is not reachable at the expected path. Without a running VMI to query, the export binary discovers overlay files by naming convention on the state PVC and runs `qemu-img info --output=json` on each to verify the data-file chain. If a data-file is missing or unreadable, that disk is marked `unavailable` in the export metadata and the remaining disks proceed normally.
+The export pod mounts the state PVC and all VM data volumes read-write, plus an emptyDir for NBD Unix sockets. The volumes do not need to be at the paths used by virt-launcher: every `qemu-img` and `qemu-nbd` call passes the data file explicitly through `--image-opts`. The export binary finds each overlay by naming convention on the state PVC. A missing overlay fails the backup.
 
 The export server container image must include `qemu-nbd` and `qemu-img` for bitmap management.
 
 For each healthy disk, the export starts:
 ```bash
 qemu-nbd --read-only --persistent --shared=8 \
-         --socket=/sockets/${diskname}.sock \
-         --bitmap=${CHECKPOINT_NAME} \
-         --format=qcow2 \
-         ${overlay}
+         --socket=${socket_dir}/${diskname}.sock \
+         --bitmap=${BASE_CHECKPOINT} \
+         --image-opts ${image_opts}
 ```
 
 ### Checkpoint and bitmap management
 
-Offline incremental backups follow the same checkpoint semantics as the online (libvirt) path.
+Offline incremental backups follow the same checkpoint semantics as the online path.
 
-On startup, the export pod validates the bitmaps referenced by the `VirtualMachineBackupTracker` on each disk overlay using `qemu-img info --output=json`. Bitmaps with the `in-use` flag or marked inconsistent (e.g., from a prior VM crash) trigger a fallback to full mode for that disk, and the tracker is updated accordingly. A disk with no existing bitmap (e.g., a hotplugged disk not present in prior backups) gets a full backup while other disks proceed as incremental.
+On startup, the export pod validates the bitmaps referenced by the `VirtualMachineBackupTracker` on each disk overlay using `qemu-img info --output=json`. Bitmaps with the `in-use` flag or marked inconsistent (e.g., from a prior VM crash) trigger a fallback to full mode for that disk. The tracker is not changed. A disk with no existing bitmap (e.g., a hotplugged disk not present in prior backups) gets a full backup while other disks proceed as incremental.
 
 The bitmap lifecycle is split between the export pod and the next VM start:
 
-1. **Create new bitmap (startup):** After validation, the export pod runs `qemu-img bitmap --add` on each overlay. This applies to every backup type (full and incremental) and every disk, because each backup must create the baseline bitmap for the next incremental backup. The bitmap is created before `qemu-nbd` starts, since `qemu-nbd --read-only` locks the overlay against modification. The new bitmap starts empty and does not advance the checkpoint; that is the tracker's role.
+1. **Create new bitmap (startup):** After validation, the export pod removes stale bitmaps (see "Pruning and cleanup") and runs `qemu-img bitmap --add` on each overlay. This applies to every backup type (full and incremental) and every disk, when the backup source is a `VirtualMachineBackupTracker`. The bitmap is created before `qemu-nbd` starts, since `qemu-nbd --read-only` locks the overlay against modification. The new bitmap starts empty and does not advance the checkpoint; that is the tracker's role.
 2. **Serve data:** `qemu-nbd --read-only` starts per disk, exposing the previous checkpoint's dirty extents and block data. In pull mode, the export pod serves this over HTTP. In push mode, it reads from the local `qemu-nbd` process and writes to the target PVC.
 3. **Advance tracker (completion):** The backup controller updates the `VirtualMachineBackupTracker` only when the backup completes (see "Completion semantics"). If the backup fails (VM deletion, pod crash), the tracker is not advanced and the chain is preserved for retry.
-4. **Remove old bitmap (deferred to VM start):** Verification of the new bitmap and removal of the old checkpoint bitmap are handled during checkpoint redefinition when the VM next starts.
 
 Since `qemu-img bitmap` operates per-disk with no multi-disk transaction support, a pod crash during bitmap creation can leave partial state (bitmap added on some disks but not others). If the VMExport is still active, the export pod restarts and validates each disk: if a bitmap matching the backup's checkpoint name already exists and is consistent, it is reused; if it exists but is inconsistent, it is removed and recreated. Fallback to full mode is only needed if the previous checkpoint's bitmap (the one being read) is corrupt.
 
@@ -106,20 +107,47 @@ The bitmap management phase runs while the VM is stopped and after the backup co
 
 ### Pruning and cleanup
 
-Orphaned bitmaps from prior crashes or interrupted operations are detected during checkpoint redefinition at VM start. A bitmap is orphaned if no entry in the tracker's checkpoint list references it. Orphaned bitmaps are removed; all others are left untouched.
+Orphaned bitmaps from prior crashes or interrupted operations are removed by the export pod before it adds the new bitmap. A bitmap is kept only if it is the base checkpoint, the new checkpoint, or the latest checkpoint of a tracker of this VM.
 
 Checkpoint retention policy is outside the scope of this VEP.
 
-### Boot-time checkpoint ordering
+### After the VM starts
 
-When the VM starts after offline backups, the VMI controller processes checkpoints in order:
+Nothing is done with checkpoints at boot. virt-launcher reuses the overlay as it is, so offline bitmaps stay in place. The base checkpoint is redefined at the next online backup, the same way as for online checkpoints.
 
-1. **Redefine checkpoints** across all associated `VirtualMachineBackupTracker` CRs. Redefinition recreates bitmap tracking in the running VM's backend. Offline checkpoints are redefined the same way as online checkpoints; the bitmap already exists on disk and `--redefine` adopts it.
-2. **Checkpoint pruning** removes bitmaps exceeding `retainCheckpoints`, including any accumulated while the VM was stopped.
+### Backing up VMs without CBT state (Beta)
+
+In Alpha, every eligible volume must already have CBT state, created by virt-launcher when the VM runs with CBT enabled. The backup fails otherwise. This happens when the VM was never started, when it never ran with CBT, or when a volume became eligible while the VM was stopped.
+
+In Beta, a disk without an overlay is read directly and backed up as full, instead of failing the backup. Its overlay is created at the next boot, as today, so the first backup after that boot is full for that disk, and later backups are incremental. This allows covering VMs without a bound VMState PVC, which have no overlays at all, and disks added while the VM is stopped.
+
+The tracker advances only if the backup added a new bitmap to at least one disk.
+
+#### Backup pod
+
+The offline backup runs its own backup pod, split into prepare, serve and push steps, following a design proposed by @acedus. Each step has one job, which addresses earlier feedback that the export path took on too many.
+
+- **Prepare** sets up CBT state, and is the only step that writes it: it prunes stale bitmaps and adds the new checkpoint bitmap.
+- **Serve** (pull mode) is the only actual export step. It serves volume data over a secure endpoint and reuses the existing export machinery (certificates, token, endpoint) on purpose.
+- **Push** copies volume data to the target PVC.
+
+Serve and push only read volume data.
+
+Today the backup pod runs as a VirtualMachineExport, which gives it the secure data path without reimplementing it. Moving it to a dedicated backup pod outside VirtualMachineExport can be considered later. Not in scope for Beta.
+
+#### Shared access to the CBT state
+
+The prepare step and virt-launcher run at different times but modify the same overlays on the VMState PVC. Each must be able to modify what the other wrote.
+
+Only the prepare step writes CBT state, serve and push stay read-only. The current idea is:
+
+* Run the whole backup pod with UID/GID 107, as non-root virt-launcher pods, so that reading disks and writing the push target behave as in online backups. If the prepare step runs into files it cannot write, it fails with a clear error.
+* For SELinux, rely on the relabeling done when a pod mounts the VMState PVC.
+* Validate existing overlays before modifying them and pass the data file explicitly.
 
 ### Known limitations
 
-Only one offline incremental backup can be performed between VM starts. No guest writes occur while the VM is stopped, so a second offline incremental would produce an empty delta. The export pod checks the latest checkpoint bitmap on startup and reports an empty bitmap via status; the backup controller fails the request based on that status. A full (non-incremental) backup while the VM remains stopped proceeds normally.
+A second offline incremental while the VM remains stopped has an empty delta. It succeeds, like an online incremental with no changes.
 
 **Pull mode trust boundary.** CR deletion advances the tracker regardless of whether the user pulled all data. On-disk data remains intact (the VM is stopped and nothing has changed on the volume), but an incomplete pull creates a gap in the user's external backup chain that KubeVirt does not detect.
 
@@ -145,7 +173,7 @@ For online backups, push mode hotplugs the target PVC into the running VM and `v
 
   The output format, file naming, and directory layout match online push mode (see VEP #25), so existing restore tooling works unchanged.
 
-  The backup completes when all disks have been written and the export pod exits with phase `Succeeded`. The backup controller detects completion via the pod's phase, not via VMI status (there is no VMI). If the pod fails or is killed, the backup is marked `Failed` and the tracker is not advanced. See "Completion semantics" for the full distinction between push and pull.
+  The backup completes when all disks have been written and the VirtualMachineExport reaches phase `Terminated`. The backup controller detects completion via the export, not via VMI status (there is no VMI). If the pod fails or is killed, the backup is marked `Failed` and the tracker is not advanced. See "Completion semantics" for the full distinction between push and pull.
 
 ### Completion semantics
 
@@ -153,23 +181,23 @@ Offline backup has two distinct completion models depending on the mode.
 
 **Pull mode** completes on CR deletion. See "Known limitations." TTL expiry is a failure and does not advance the tracker.
 
-**Push mode** only succeeds if the export pod exits `Succeeded`, and only then does the tracker advance. A pod failure or CR deletion fails the backup and leaves the tracker untouched.
+**Push mode** only succeeds if the export reaches `Terminated`, and only then does the tracker advance. A pod failure or CR deletion fails the backup and leaves the tracker untouched.
 
-Online push completes via VMI status (`DOMAIN_JOB_COMPLETED`), offline push via pod phase, and offline pull via CR deletion.
+Online push completes via VMI status (`DOMAIN_JOB_COMPLETED`), offline push via the export phase, and offline pull via CR deletion.
 
 ### Storage Access and Concurrency
 
-The export pod mounts both the state PVC and data volume PVCs read-write. On RWX storage, concurrent access could corrupt QCOW2 metadata. The VMI and Backup controllers enforce mutual exclusion as described in "VM start prevention & Deletion handling."
+The export pod mounts both the state PVC and data volume PVCs read-write. On RWX storage, concurrent access could corrupt QCOW2 metadata. The VM start hold enforces mutual exclusion as described in "VM start prevention & Deletion handling."
 
 ## API Examples
 
 No new CRs or subresources are introduced. Offline backup reuses the existing VirtualMachineBackup API from VEP #25.
 
-The VirtualMachineBackup status includes an `offline` field:
+The VM status shows the backup that holds it:
 
 ```yaml
 status:
-  offline: true
+  backupInProgress: my-backup
 ```
 
 ## Alternatives
@@ -203,17 +231,20 @@ On upgrade, offline backup becomes available behind a feature gate. On rollback,
 - Happy path: create an online backup with checkpoint, write additional data, stop the VM, perform an offline incremental backup, verify the dirty extent map reflects only the new writes, confirm the VM starts successfully after completion.
 - VM start is blocked during backup and unblocks after completion.
 - Fallback to full backup when no checkpoint exists.
-- VM deletion during backup: backup aborted, VM deletion proceeds.
-- Concurrent backup rejection: two offline backups for the same stopped VM, second is failed immediately.
+- VM deletion during backup: backup fails with `SourceLost`, VM deletion proceeds.
+- Concurrent backups: two offline backups for the same stopped VM, the second waits for the first.
 - VM start during pull backup: VM start is blocked until the vendor deletes the backup CR.
 - VM start during push backup: gate delays VMI, export pod finishes writing, backup completes, VM starts.
 - Hotplugged disk backup: VM with a new disk not present in prior backups; new disk gets full backup, existing disks get incremental.
-- Second incremental rejected: no guest writes since last backup, second incremental request rejected.
+- Second incremental with no changes: succeeds with an empty delta.
 - Full backup after incremental: full (non-incremental) backup succeeds while VM remains stopped.
 - Bitmap partial failure recovery: crash during bitmap creation, export pod restarts and recovers (reuses valid bitmaps, recreates inconsistent ones).
 - CR deletion during backup (pull mode): tracker advanced, export pod cleaned up.
 - Incremental chain continuity: Full, Incremental, Incremental chain; each backup creates a bitmap; third backup's extents reflect only writes since the second.
-- Offline checkpoint survives VM start: offline checkpoint redefined normally during boot-time redefinition, incremental chain intact.
+- Offline checkpoint survives VM start: the next online incremental redefines it and stays incremental.
+- VM that was never started: the first backup is full, in push and pull mode.
+- VM without a bound VMState PVC: the backup creates no state. After the first boot, the next backup is full and the one after it is incremental.
+- Disk added while the VM is stopped: the new disk is full and the other disks are incremental. After the next boot, the first backup is full for the new disk and later backups are incremental.
 
 ## Implementation Phases
 
@@ -223,23 +254,35 @@ On upgrade, offline backup becomes available behind a feature gate. On rollback,
 - VM deletion handling.
 - Tracker advancement on completion.
 - Completion semantics: CR deletion finalizer, VM start gating.
-- Boot-time checkpoint redefinition and pruning.
+- Stale bitmap pruning in the export pod.
 - Feature gate: `OfflineIncrementalBackup` (disabled by default). Requires `IncrementalBackup` from VEP #25.
 
-### Beta (TBD)
+### Beta (v1.11)
 
 - Feature gate enabled by default.
 - No data corruption incidents reported during Alpha.
 - E2E tests passing in CI for at least one release cycle.
+- Offline backup of a VM without a bound VMState PVC succeeds as a full backup, in push and pull mode.
+- A disk without an overlay is backed up as full instead of failing the backup.
+- Push mode TTL, so that a push backup that hangs cannot hold VM start indefinitely.
+- Backup pod split into prepare, serve and push, with only prepare writing CBT state.
+- Shared access to the VMState PVC defined and implemented.
+- Shared access validated on an SELinux-enforcing cluster, including two backups that share a target PVC.
 
 ### GA (TBD)
 
 - Feature gate removal.
 - Stable in Beta for at least one release cycle.
 
+### Future work
+
+- Creating the overlay in the prepare step for disks without one, so that the backup after the first full is already incremental. If the overlay cannot be created, the disk falls back to a raw full backup. For example, a VMState PVC created for TPM or EFI before CBT was enabled has no room for CBT state, because the CBT overhead is only added when the PVC is created.
+- Creating the VMState PVC when needed, and incremental backups for VMs without CBT state. Postponed until Declarative VMState ([VEP 312](../../312-declarative-vmstate/vep.md)) matures.
+
 ## References
 
 - VEP #25: [Storage agnostic incremental backup using qemu](https://github.com/kubevirt/enhancements/blob/main/veps/sig-storage/incremental-backup.md)
 - VEP #25.1: [Advanced checkpoint management](https://github.com/kubevirt/enhancements/pull/400)
 - VEP #90: [Utility Volumes](https://github.com/kubevirt/enhancements/blob/main/veps/sig-storage/utility-volumes.md)
+- VEP #312: [Declarative VMState PVC](../../312-declarative-vmstate/vep.md)
 - oVirt Backup API: https://www.ovirt.org/develop/release-management/features/storage/incremental-backup.html
