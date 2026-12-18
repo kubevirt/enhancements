@@ -5,8 +5,8 @@
 ### Target releases
 
 - This VEP targets alpha for version: `1.11`
-- This VEP targets beta for version: `1.12`
-- This VEP targets GA for version: `1.13`
+- This VEP targets beta for version: `TBD`
+- This VEP targets GA for version: `TBD`
 
 ### Release Signoff Checklist
 
