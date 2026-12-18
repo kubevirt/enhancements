@@ -123,8 +123,7 @@ under that directory.
 ### Virt Runtime API
 
 The following operations are separate RPCs on the Virt Runtime API.
-`virt-handler` uses the API only when `PluggableVirtualizationStack` is enabled
-and an alternate stack is selected. Enabling the feature gate alone does not
+`virt-handler` uses the API only when `PluggableVirtualizationStack` is enabled, an alternate stack is selected and when the specific hook is permitted. Enabling the feature gate alone does not
 change behavior. VMIs using the default Libvirt/QEMU stack continue to use
 the in-tree implementation.
 
@@ -144,9 +143,9 @@ The per-VMI requests carry a JSON-encoded VMI snapshot and a
 `VirtRuntimeContext` that also contains the host PID of the local
 `virt-launcher` and the JSON-encoded `api.DomainSpec`, when available.
 
-Alternate runtimes implement all four RPCs. A runtime that does not need
-resource adjustment or housekeeping returns success without making changes
-for that operation. RPCs have deadlines and must be idempotent. An unavailable
+Alternate runtimes implement can implement one or more of these RPCs.
+A runtime that does not need resource adjustment or housekeeping returns success without making changes for that operation.
+A runtime that doesn't want to replace the default logic for a certain operation can omit it from `spec.runtime.permittedHooks` in the `VirtualizationStackPlugin` CR above. RPCs have deadlines and must be idempotent. An unavailable
 endpoint, an unimplemented RPC, or any other RPC failure is reported rather
 than ignored or routed to the in-tree runtime. `virt-handler` retries transient
 failures and reports per-VMI failures through the existing reconciliation paths.
