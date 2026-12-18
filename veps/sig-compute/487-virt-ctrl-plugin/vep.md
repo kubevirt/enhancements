@@ -27,9 +27,15 @@ assembly.
 
 Today, `virt-controller` renders a `virt-launcher` pod spec that contains several values specific to the in-tree Libvirt/QEMU virtualization stack. Examples are the `compute` container's image itself, command-line arguments, runtime directories, memory overhead, and stack-specific node-selectors. This prevents an out-of-tree virtualization stack from supplying its own `virt-launcher` without modifying KubeVirt core.
 
-The selected stack renderer receives the VMI and resolved rendering context.
-It returns a `StackRenderResult` containing the stack-specific parts.
-`virt-controller` assembles and validates the final Pod.
+This VEP proposes two hook points in the launcher pod rendering process to invoke plugin rendeirng logic:
+
+  1. An RPC renderer which receives the VMI and resolved rendering context. It returns a
+`StackRenderResult` containing the stack-specific parts for `virt-controller`
+to assemble into a Pod.
+
+  2. A CEL (Common Expression Language) renderer instead
+modifies the Pod produced by default in-tree rendering. `virt-controller`
+validates the final Pod in both cases.
 
 ## Motivation
 
@@ -46,11 +52,15 @@ Examples of stack-specific behavior include:
 
 A stack-rendering RPC lets alternate stacks supply these parts while reusing
 KubeVirt's generic storage, resource allocation and orchestration related fields.
+CEL provides a declarative option for stacks that only need to modify the
+default-rendered Pod.
 
 ## Goals
 
 - Support RPC plugins that receive the VMI and rendering context and return
   a typed `StackRenderResult`.
+- Support CEL plugins that modify the default-rendered launcher Pod before
+  final validation.
 - Keep stack-specific rendering in the selected renderer and common Pod
   assembly in `virt-controller`.
 - Keep Kubernetes clients, informer stores, controller caches, and cluster-state
@@ -86,8 +96,8 @@ KubeVirt's generic storage, resource allocation and orchestration related fields
   and need to construct its Pod without changing KubeVirt core.
 - **Platform operators** who install and configure virtualization stack
   plugins.
-- **KubeVirt maintainers** who own the RPC contract, orchestration, and final
-  validation.
+- **KubeVirt maintainers** who own the renderer contracts, orchestration, and
+  final validation.
 - **KubeVirt distributors** who may ship additional renderers while preserving
   the upstream control-plane contract.
 
@@ -136,8 +146,8 @@ migration-specific metadata, scheduling constraints, and SELinux settings
 before creating the target Pod.
 
 These paths mix stack-level and KubeVirt-level rendering. This VEP separates
-the 2 parts and lets the cluster administrator configure a plugin for
-stack-level rendering.
+the 2 parts so a plugin can replace stack-level rendering over RPC or modify
+the assembled default Pod with CEL.
 
 ## Design
 
@@ -149,35 +159,65 @@ stack-level rendering.
   2. `RenderLaunchManifestNoVm`, and
   3. `RenderMigrationManifest`.
   
-Each entrypoint function internally calls the 2 proposed rendering stages `renderStack` and `assembleFinalPod` one after the other, and returns the final pod back to the calling controller. The controller creates the returned Pod.
+Each entry point calls `renderStack` and then `assembleFinalPod`. When an RPC
+renderer is configured, `renderStack` calls the RPC service for a
+`StackRenderResult`. Otherwise, including when a CEL renderer is configured,
+the in-tree renderer selected by the current hypervisor configuration
+(Libvirt/QEMU/KVM or Libvirt/QEMU/MSHV) returns the same result type.
 
-`renderStack` invokes the selected stack renderer. A configured plugin runs as
-an RPC service and returns `StackRenderResult`. When no plugin is configured,
-the in-tree renderer selected by the current hypervisor configuration (i.e., Libvirt/QEMU/KVM or Libvirt/QEMU/MSHV) returns
-the same result type. Both go through the same final Pod assembly stage.
+Both results go through the same Pod assembly stage. A configured CEL
+renderer runs after assembly and before final Pod validation. The controller that called `TemplateService`
+only creates the final pod returned by it.
 
 ```mermaid
 flowchart TB
+    classDef plugin fill:#fce4ec,stroke:#ad1457,color:#4a1028
+    classDef coreRefactored fill:#fff3e0,stroke:#ef6c00,color:#4e2600
+    classDef coreUnchanged fill:#e3f2fd,stroke:#1565c0,color:#102a43
     Controller["VMI / migration controller"]
     subgraph Template["TemplateService"]
         Entry["RenderLaunchManifest / RenderLaunchManifestNoVm<br/>RenderMigrationManifest"]
         Stack["renderStack"]
         InTree["In-tree stack renderer"]
         Assembly["Validate StackRenderResult<br/>assembleFinalPod"]
+        CEL["Evaluate CEL and apply Pod modifications"]
         Final["Validate final Pod"]
     end
-    Plugin["Stack renderer plugin Service"]
+    Plugin["RPC stack renderer Service"]
     API["Kubernetes API server"]
     Controller -->|"VMI + core rendering inputs"| Entry
     Entry --> Stack
-    Stack -->|"no plugin configured"| InTree
+    Stack -->|"no RPC renderer configured"| InTree
     Stack -->|"RPC: VMI + StackRenderContext"| Plugin
     Plugin -->|"StackRenderResult"| Assembly
     InTree -->|"StackRenderResult"| Assembly
     Entry -->|"original VMI + core assembly inputs"| Assembly
-    Assembly --> Final
+    Assembly -->|"no CEL renderer configured"| Final
+    Assembly -->|"CEL renderer configured: default-rendered Pod"| CEL
+    CEL -->|"modified Pod"| Final
     Final -->|"Pod"| Controller
     Controller -->|"create Pod"| API
+    class Plugin,CEL plugin
+    class Stack,Assembly,Final coreRefactored
+    class Controller,Entry,API,InTree coreUnchanged
+```
+
+Legend for above flowchart:
+
+```mermaid
+---
+config:
+  flowchart:
+    nodeSpacing: 12
+    padding: 6
+---
+flowchart TB
+    classDef plugin fill:#fce4ec,stroke:#ad1457,color:#4a1028
+    classDef coreRefactored fill:#fff3e0,stroke:#ef6c00,color:#4e2600
+    classDef coreUnchanged fill:#e3f2fd,stroke:#1565c0,color:#102a43
+    LegendPlugin["External plugin"]:::plugin
+    LegendRefactored["New or refactored KubeVirt core"]:::coreRefactored
+    LegendUnchanged["Unchanged KubeVirt core"]:::coreUnchanged
 ```
 
 The stack-rendering interface is defined in `TemplateService`:
@@ -201,7 +241,8 @@ errors prevent Pod creation for the affected VMI.
 VEP ([#359](https://github.com/kubevirt/enhancements/issues/359) proposes a `ManifestRenderer` - that still remains the
 Pod-producing interface. `StackRenderer` is an internal extension point within
 `TemplateService`. The offline renderer used by `PodFromVM` and `PodFromVMI`
-leaves the plugin unset and uses the in-tree implementation without RPC.
+leaves the plugin unset and uses the in-tree implementation without calling RPC
+or evaluating CEL.
 
 ### Renderer Input
 
@@ -261,9 +302,18 @@ For migration, assembly adds the migration label and annotation, added node
 selectors, source anti-affinity, handler-image affinity where required, and
 the target SELinux level. Stack-specific CPU selectors come from the renderer.
 
+### CEL Renderer
+
+A CEL renderer is an alternative to an RPC renderer, not a second step after
+RPC rendering. `virt-controller` first renders and assembles the Pod using the
+default in-tree path. It then evaluates the registered CEL expressions against
+that Pod in-process and applies the resulting modifications. The CEL renderer
+does not implement `StackRenderer` or return a `StackRenderResult`.
+
 ### Registration
 
-The `VirtualizationStackPlugin` resource identifies the RPC Service:
+The initial `VirtualizationStackPlugin` API supports only RPC renderer plugins.
+An RPC registration identifies the Service:
 
 ```yaml
 apiVersion: virstackplugin.kubevirt.io/v1alpha1
@@ -284,40 +334,48 @@ spec:
     socketName: openvmm-mshv.sock
 ```
 
+When CEL support is added, a renderer registration selects either RPC or CEL,
+not both. A CEL registration does not require a Service. The CEL configuration
+schema will be defined in phase 2.
+
 ### Renderer Selection
 
-The mechanism by which a certain alternate virtualization stack is selected for a cluster is defined by the parent VEP. If a custom virt-stack is registered via the `VirtualizationStackPlugin` CR, and has declared a rendering plugin, `virt-controller` resolves calls its defined renderer.
+The parent VEP defines how a virtualization stack is selected. If the selected
+stack declares a renderer in its `VirtualizationStackPlugin` resource,
+`virt-controller` uses the corresponding RPC or CEL path.
 
 The selection is stable for the lifetime of a launcher Pod. Reconciliation may
 re-render before Pod creation, but it must not mutate an already-created
 launcher Pod to a different stack or renderer. Migration targets use the same
 stack as the source VMI.
 
-An unset plugin selects the in-tree renderer. A missing or unavailable
-configured plugin is an error.
+An unset plugin selects the in-tree renderer without post-processing. A missing
+or unavailable configured plugin is an error.
 
 ### Validation
 
-Core validates the result before assembly: required compute fields, permitted
-container fields and devices, volume references, name collisions, and output
-size limits. Compute resources remain core-owned. The assembled Pod is
-validated against cluster policy before creation.
+Core validates the `StackRenderResult` before assembly: required compute
+fields, permitted container fields and devices, volume references, name
+collisions, and output size limits. After any CEL modifications, core validates
+the final Pod before creation to enforce cluster policy and preserve
+core-owned fields such as compute resources.
 
 ### Failure Handling and VMI Status
 
 Renderer failure never makes `virt-controller` itself unready. It prevents Pod
 creation only for the affected VMI.
 
-Registration, version compatibility, RPC, and validation failures are reported
-through VMI conditions and rate-limited events. Messages include the selected
-stack and a sanitized error summary, not the full request.
+Registration, version compatibility, RPC, CEL, and validation failures are
+reported through VMI conditions and rate-limited events. Messages include the
+selected stack and a sanitized error summary, not the full request.
 
 RPCs have bounded deadlines. Recovery uses controller work-queue retry and
-backoff. A failed plugin invocation never falls back to another stack.
+backoff. A failed plugin invocation never falls back to another stack or to
+the unmodified default Pod.
 
 ## API Versioning
 
-The `VirtualizationStackPlugin` CRD and stack-rendering API are versioned
+The `VirtualizationStackPlugin` CRD and stack-rendering RPC API are versioned
 separately. The configured rendering API version determines:
 
 - input field semantics;
@@ -340,7 +398,7 @@ dispatch during alpha.
 
 With the gate disabled, only the default in-tree virtualization stack is supported:
 
-- external RPC registrations are not invoked;
+- RPC and CEL renderers are not invoked;
 - existing VM and VMI APIs require no changes.
 - The in-tree renderer and final assembly preserve existing launcher Pod
   behavior. Golden and end-to-end tests enforce this invariant.
@@ -383,6 +441,19 @@ the core Deployment.
 
 The independently managed Service model keeps that lifecycle separate.
 
+## Implementation Plan
+
+1. **Phase 1 (alpha): RPC only.** Add the versioned RPC contract, renderer
+   adapter, and shared Pod assembly while preserving the default in-tree
+   rendering behavior.
+2. **Phase 2: CEL rendering.** Add CEL as an alternative renderer type.
+   Render the Pod using the default in-tree path, then apply CEL modifications
+   before final Pod validation.
+3. **Phase 3: Structured Plugins integration.** Expose the launcher-rendering
+   API through the Structured Plugins (#190)
+   mechanism. The launcher-rendering API may change to meet the requirements
+   of that mechanism.
+
 ## Functional Testing Approach
 
 ### Unit tests
@@ -391,8 +462,8 @@ The independently managed Service model keeps that lifecycle separate.
   the pre-refactor path.
 - Run the same output-validation test table against the in-tree default
   renderer and RPC adapter.
-- Verify plugins receive a sanitized VMI copy and rendering context and return
-  a `StackRenderResult`.
+- Verify RPC plugins receive a sanitized VMI copy and rendering context and
+  return a `StackRenderResult`.
 - Verify assembly preserves core-owned fields, VMI storage, user hook sidecars,
   resource calculation, and supplementary overhead.
 - Verify migration context preserves custom source labels and established
@@ -401,7 +472,7 @@ The independently managed Service model keeps that lifecycle separate.
 - Verify oversized, malformed, incomplete, and conflicting results are rejected.
 - Verify configured API-version validation, deadlines, cancellation, status mapping, and
   malformed responses.
-- Verify offline rendering remains in-tree and makes no RPC calls.
+- Verify offline rendering remains in-tree without calling RPC or evaluating CEL.
 
 
 ### Conformance tests
@@ -411,7 +482,6 @@ against an RPC service without deploying a KubeVirt cluster. It verifies:
 
 - deterministic and idempotent rendering;
 - supported render modes;
-- contract-version behavior;
 - valid stack fragments and resource ownership;
 - compatibility with core Pod assembly;
 - error handling;
@@ -431,6 +501,8 @@ against the versioned stack-rendering contract.
 - Return a forbidden privileged container and verify Pod creation is blocked.
 - Upgrade `virt-controller` while VMIs rendered by the RPC plugin are running.
 - Verify renderer updates affect new Pods without mutating running Pods.
+- In phase 2, verify a CEL renderer modifies the default-rendered Pod and that
+  CEL errors or invalid modifications prevent Pod creation.
 
 ## Implementation History
 
@@ -446,6 +518,8 @@ against the versioned stack-rendering contract.
 
 ### Alpha
 
+For Alpha v1:
+
 - [ ] Guard renderer selection and dispatch with the
   `PluggableVirtualizationStack` feature gate.
 - [ ] Demonstrate semantic equivalence of the in-tree default renderer with
@@ -460,8 +534,17 @@ against the versioned stack-rendering contract.
 - [ ] Verify that invalid output from the renderer plugin cannot create a Pod.
 - [ ] Verify that a renderer failure affects only VMIs selecting that renderer.
 
+For Alpha v2:
+
+- [] Add the CEL-based launcher rendering as another hook point.
+- [] Migrate launcher-rendering API to be a part of Structured Plugins.
+
+
 ### Beta
 
+- [ ] Launcher rendering API through Structured Plugins should be stable and serve the use-cases of custom virtualization stacks.
+- [ ] Expose the launcher-rendering API as part of the Structured Plugins
+  mechanism.
 - [ ] Implement stack-rendering RPC discovery, mTLS, deadlines,
   cancellation, and error mapping.
 - [ ] Run contract tests against RPC renderers.
@@ -478,7 +561,8 @@ against the versioned stack-rendering contract.
 #### On-By-Default Readiness
 
 - [ ] The default renderer has no known behavior regression.
-- [ ] Operator status clearly identifies invalid and unavailable renderers.
+- [ ] VEP #82 (PR #311) is proposing `status` field for the `VirtualizationStackPlugin` CRD.
+  If the registered renderer is unavailable, the status of `VirtualizationStackPlugin` CR will be `NotReady`, which will block workload admission.
 - [ ] Metrics and alerts distinguish plugin failures from core reconciliation
   failures.
 - [ ] Documentation covers installation, upgrades, troubleshooting, and
