@@ -5,8 +5,8 @@
 ### Target releases
 
 - This VEP targets alpha for version: `1.11`
-- This VEP targets beta for version: `1.12`
-- This VEP targets GA for version: `1.13`
+- This VEP targets beta for version: `TBD`
+- This VEP targets GA for version: `TBD`
 
 ### Release Signoff Checklist
 
@@ -56,7 +56,7 @@ Additionally, KubeVirt only utilizes around 20% (~57/292) of all the Libvirt API
 
 KubeVirt Structured Plugins provide extension points for adding out-of-tree functionality to specific parts of KubeVirt. They augment the behavior of the core implementation rather than replace its virtualization stack. Virtualization stack plugins define a different boundary: they replace the Libvirt/QEMU-specific implementation across the relevant KubeVirt components with an implementation for another virtualization stack.
 
-The mechanisms have different responsibilities, but share infrastructure. The new `VirtualizationStackPlugin` CRD references the controller renderer Service and Structured Plugins `Plugin` CRs for runtime hooks and stack-specific admission. Runtime hook contracts are defined by the virt-handler child proposal ([#487](https://github.com/kubevirt/enhancements/issues/487)).
+In Alpha v1, the `VirtualizationStackPlugin` CRD references Structured Plugins `Plugin` CRs only for stack-specific admission. The controller renderer (VEP #487) and `virt-handler` runtime (VEP #515) are configured directly in the stack registration.
 
 ## Goals
 
@@ -135,44 +135,48 @@ This VEP defines the feature gate, the `VirtualizationStackPlugin` registration 
 | [VEP 487: Pluggable virt-launcher Pod rendering in virt-controller](https://github.com/kubevirt/enhancements/issues/487) | Controller plugin API, rendering, pod assembly, validation, and component-specific failure handling. |
 | [VEP 515: Virt-Handler Runtime Plugin](https://github.com/kubevirt/enhancements/issues/515) | Runtime hooks, node labeling and topology, device-plugin ownership, and handler-launcher integration, including migration. |
 
+### Long-term Plan for the Pluggable Virtualization Stack VEPs
+
+Structured Plugins should become the single mechanism for extending KubeVirt, including replacing the default virtualization stack with an alternate backend. By Alpha v2, all custom-stack extension points covered by these VEPs will use the Structured Plugins `Plugin` CRD: launcher rendering, `virt-handler` runtime hooks, and stack-specific admission.
+
+Starting in Alpha v2, `VirtualizationStackPlugin` remains the stack registration, but its spec only lists the installed `Plugin` CRs that make up the custom stack. The direct renderer and runtime configuration is transitional and applies only to Alpha v1. The child proposals own the integration of those extension points into Structured Plugins.
+
 ### Feature Gate
 
 `PluggableVirtualizationStack` is configured through the `KubeVirt` CR:
 
 - **Disabled:** preserve existing default-stack behavior and admission installation. No change in KubeVirt's behavior.
 - **Enabled:**
-  - Case 1: No `VirtualizationStackPlugin` CR is registered: preserves KubeVirt's original functionality.
-  - Case 2: If a `VirtualizationStackPlugin` CR is registered, its status is reported/maintained by KubeVirt. The default stack-specific admission webhooks/policies are not installed. VM/VMI admission is blocked until the `VirtualizationStackPlugin` CR's status is Ready.
-- Alternate-stack runtime and admission integration also requires the existing `Plugins` gate.
+  - No `VirtualizationStackPlugin` CR is registered: preserve KubeVirt's original functionality.
+  - A `VirtualizationStackPlugin` CR is registered: use the custom stack. Admission behavior is staged: Alpha v1 omits KubeVirt's default admission for certain CRDs (see list below) and relies on administrator-installed replacement admission; Alpha v2 retains KubeVirt's webhooks but runs only stack-agnostic logic. Starting in Beta, KubeVirt will report status of the `VirtualizationStackPlugin` CR and will block VM/VMI admission until the CR has a `Ready` condition.
+- In Alpha v1, the existing `Plugins` gate is required for stack-specific admission, not for rendering or runtime hooks. In Alpha v2, it is required for all three custom-stack extension points.
 
 ### Pluggable Admission Wehbooks/Policies
 
-A cluster administrator supplies stack-specific validation and mutation through [Structured Plugins admission references](https://github.com/kubevirt/user-guide/blob/main/docs/cluster_admin/plugins.md#admission-references). The `VirtualizationStackPlugin` registration references `Plugin` CRs whose admission fields identify the required validating/mutating admission policies or webhooks. Admission resource references (i.e., exact policy/webhook names) are not duplicated in the `VirtualizationStackPlugin` CR.
+A cluster administrator supplies stack-specific validation and mutation through Structured Plugins. Each admission `Plugin` CR declares its admission webhooks or policies, and `VirtualizationStackPlugin.spec.pluginRefs` references the `Plugin` CRs that provide admission for the custom stack. Admission resource names are not duplicated in the `VirtualizationStackPlugin` CR.
 
 #### Ownership of Stack-Agnostic Admission
 
-The current admission webhooks run both stack-agnostic and Libvirt/QEMU-stack-specific logic. This VEP proposes to decouple them into stack-agnostic component (which holds for all stacks) and default-stack-specific (which holds only for the default Libvirt/QEMU stack).
+Admission ownership is staged:
 
-`virt-operator` will not install the default-stack-specific admission webhooks/policies if `PluggableVirtualizationStack` FG is enabled and a `VirtualizationStackPlugin` CR is registered.
+- **Alpha v1:** When a `VirtualizationStackPlugin` is registered, `virt-operator` does not install KubeVirt's stack-specific admission webhooks or policies for virtualization-related resources. The initial list, based on the [VEP 311 discussion](https://github.com/kubevirt/enhancements/pull/311#issuecomment-7740597177), includes `VirtualMachineInstance`, `VirtualMachine`, `VirtualMachine.Status`, `VirtualMachineInstanceReplicaSet`, `VirtualMachinePool`, `VirtualMachineInstancePreset`, `VirtualMachineSnapshot`, `VirtualMachineRestore`, migration webhooks, and launcher Pod mutation (`virt-launcher-pod-mutator.kubevirt.io` on Pod CREATE). Admission for stack-neutral resources such as `KubeVirt` and plugin CRs remains installed. Administrators provide replacement admission for their stack using the Plugin SDK and install it independently; its `Plugin` CR is referenced from `VirtualizationStackPlugin`.
 
-The above admission logic components will be organized as follows:
+- **Alpha v2:** Refactor existing admission logic into stack-agnostic and default Libvirt/QEMU-specific parts. With a custom stack registered, KubeVirt continues to install admission webhooks for the affected resources, but only stack-agnostic logic executes. How execution of the stack-specific logic is disabled remains to be decided. Options include:
+  - Keep both logic paths in `virt-api` webhooks and select the stack-agnostic path when a `VirtualizationStackPlugin` is registered.
+  - Move stack-specific logic to VAPs/MAPs installed by `virt-operator` and omit installation of those policies for a registered custom stack.
 
-- Stack-agnostic admission logic will be incorporated into CRD CELs (see kubevirt/kubevirt#20370) and continue to reside in the `virt-api` webhooks.
-
-- The Default-stack-specific admission logic will be moved into Validating and Mutating Admission Policies installed by the `virt-operator`. An example of such a VAP is in kubevirt/kubevirt#20314.
+Going forward, any new admission logic should be explicitly classified as stack-specific where appropriate; otherwise they remain installed for all stacks. Admission logic in CRD CEL must remain stack-neutral because it cannot be conditionally disabled for a custom stack.
 
 #### Installation and Administrative Responsibility
 
-The `virt-operator` installation provides the `KubeVirt` and `VirtualizationStackPlugin` CRDs during bootstrap, before a `KubeVirt` CR is created. However, the existing Structured Plugins' `Plugin` CRD is installed when `virt-operator` reconciles a `KubeVirt` CR. So, it could happen that a `VirtualizationStackPlugin` CR references a Plugin before the Plugin CRD has been created - in which case the `VirtualizationStackPlugin` CR's status will be Not Ready.
+The `virt-operator` installation provides the `KubeVirt` and `VirtualizationStackPlugin` CRDs during bootstrap, before a `KubeVirt` CR is created. The Structured Plugins `Plugin` CRD is installed when `virt-operator` reconciles a `KubeVirt` CR, so a stack registration may reference a `Plugin` before its CRD is installed.
 
-Once the referenced plugins and admissions components are installed and available, the status of the `VirtualizationStackPlugin` will be updated to Ready.
-
-The administrator is responsible for installing compatible stack components and maintaining admission protection during upgrades. KubeVirt enforces the stack readiness gate described below before accepting VM/VMI creation; KubeVirt core readiness alone does not establish stack readiness.
+The administrator is responsible for installing compatible stack components and maintaining admission protection during upgrades. In Alpha, the administrator verifies dependencies before submitting workloads. Starting in Beta, KubeVirt enforces the stack readiness gate described below; KubeVirt core readiness alone does not establish stack readiness.
 
 
 ## VirtualizationStackPlugin CRD
 
-The cluster-scoped `VirtualizationStackPlugin` CRD registers the dependencies of a virtualization stack: its controller renderer Service and Structured `Plugin` CRs for runtime/node hooks and admission. A single `Plugin` CR may supply both hooks and admission references.
+The cluster-scoped `VirtualizationStackPlugin` CRD registers a virtualization stack's admission plugins, controller renderer, and virt-handler runtime. The example below shows the Alpha v1 configuration.
 
 ```yaml
 apiVersion: virstackplugin.kubevirt.io/v1alpha1
@@ -183,7 +187,6 @@ metadata:
 spec:
   pluginRefs:
     - name: clh-mshv-admissions-plugin
-    - name: clh-mshv-node-hooks-plugin
   controller:
     renderer:
       apiVersion: v1alpha1
@@ -193,28 +196,41 @@ spec:
           name: cloud-hypervisor-controller-plugin
           port: 9443
         timeout: 5s
+  runtime:
+    socketName: cloud-hypervisor-mshv-runtime.sock
+    permittedHooks:
+      - GetVirtStackDevices
+      - GetNodeLabels
+      - AdjustVMIResources
+      - HandleHousekeeping
 ```
 
-A cluster administrator creates the registration; the deployment and management of the actual plugins is handled independently by the admin. The CRD records the required `Plugin` references, controller Service reference, rendering API version, and timeout. References may precede the referenced resources. The rendering API and registration CRD are versioned separately; the rendering contract belongs to VEP 487. Runtime hook registration belongs to VEP 515.
+- `spec.pluginRefs` references Structured Plugins `Plugin` CRs for stack-specific admission only.
+- `spec.controller.renderer` configures the renderer Service, API version, and timeout as defined by VEP 487. The rendering API and registration CRD are versioned separately.
+- `spec.runtime` declares the runtime plugin's local Unix socket name and permitted hooks as defined by VEP 515, without referencing a `Plugin` CR.
 
-If a CR of the `VirtualizationStackPlugin` exists and the `PluggableVirtualizationStack` FG is enabled, that indicates that this KubeVirt cluster runs on an alternate virtualization stack. So all the plugins listed in the above CR would be invoked. Per-VMI stack selection and multiple stacks in the same cluster are out of scope for this VEP.
+In Alpha v2, `spec.pluginRefs` references the `Plugin` CRs for all three extension points. Renderer and runtime settings are declared in `Plugin` CRs rather than directly in the stack registration.
+
+A cluster administrator creates the registration and deploys and manages the plugins independently.
+
+When `PluggableVirtualizationStack` is enabled and a registration exists, KubeVirt uses the registered alternate stack. Per-VMI stack selection and multiple stacks in the same cluster are out of scope for this VEP.
 
 
 ### Readiness Status
 
-A controller in `virt-operator` maintains the registration's `status`, including a `Ready` condition with `observedGeneration`, reason, message, and transition time. It continuously monitors:
+Starting in Beta, a controller in `virt-operator` maintains the registration's `status`, including a `Ready` condition with `observedGeneration`, reason, message, and transition time. It continuously monitors:
 
-- Existence of every referenced `Plugin` CR.
+- Existence of every `Plugin` CR listed in `spec.pluginRefs`, including those providing rendering, runtime hooks, and admission.
 - Existence of the admission policies/webhook configurations referenced by those plugins and the required policy bindings.
-- Existence of the controller renderer Service and referenced port, with ready EndpointSlice endpoints.
+- For an RPC renderer, existence of the Service and port configured by its `Plugin` CR, with ready EndpointSlice endpoints.
 
 Missing or deleting dependencies, unavailable dependency APIs, or unavailable renderer endpoints keep the stack non-ready, with reasons identifying unmet requirements. `Ready=True` requires all checks to pass for the current spec generation. VM/VMI creation is rejected while the cluster's `VirtualizationStackPlugin` registration lacks a current `Ready=True` condition. Loss of readiness blocks new creations without disrupting already-running VMs.
 
-This does not require new status reporting on `Plugin` CRs. Readiness of the `VirtualizationStackPlugin` CR implies that all the plugins for the custom virtualization stack are installed, but it doesn't guarantee functional correctness (that is the responsibility of plugin authors and cluster admin). The exact status schema and creation-gate enforcement mechanism remain to be defined.
+This does not require new status reporting on `Plugin` CRs. Registration readiness covers the dependencies listed above; per-node runtime readiness is handled separately by `virt-handler` as described in VEP 515. Plugin authors and cluster administrators remain responsible for functional correctness. The exact status schema and creation-gate enforcement mechanism remain to be defined.
 
 ### Deployment and Readiness Lifecycle
 
-A typical custom-stack deployment proceeds as follows:
+A typical Beta custom-stack deployment proceeds as follows:
 
 1. The cluster administrator installs `virt-operator` without creating a `KubeVirt` CR and waits for the bootstrap-installed `VirtualizationStackPlugin` CRD to become `Established=True`.
 2. The administrator creates the `VirtualizationStackPlugin` registration. Missing dependencies leave it non-ready.
@@ -228,11 +244,12 @@ Parent-VEP coverage verifies:
 
 - The registration CRD is available during operator bootstrap.
 - With the feature gate disabled, existing installation and admission behavior is unchanged.
-- With the gate enabled, stack-agnostic admission remains active and stack-specific admission is invoked if `VirtualizationStackPlugin`  CR is registered. Otherwise, the default-stack behavior is retained.
+- With the gate enabled and no stack registered, default-stack admission is retained. With a custom stack registered, Alpha v1 omits the admission of KubeVirt's stack-specific CRDs and retains stack-neutral CRD admission. Alpha v2 also retains KubeVirt's stack-agnostic admission logic.
 - Reconciliation, upgrades, and certificate rotation preserve admission ownership and leave administrator-managed admission resources unchanged.
 - KubeVirt core readiness does not depend on custom admission readiness.
-- Missing dependencies, unavailable APIs, and renderer endpoint loss keep stack readiness false and block VM/VMI creation; dependency recovery restores readiness without affecting running VMs.
-- Registration updates invalidate stale readiness until the current generation is checked, and late installation of the `Plugin` CRD does not block KubeVirt installation.
+- In Alpha, the absence of registration readiness status does not block VM/VMI creation.
+- In Beta, missing dependencies, unavailable APIs, and renderer endpoint loss keep stack readiness false and block VM/VMI creation; dependency recovery restores readiness without affecting running VMs.
+- In Beta, registration updates invalidate stale readiness until the current generation is checked. Late installation of the `Plugin` CRD does not block KubeVirt installation in either phase.
 - A custom stack and its admission components work together end to end.
 
 Component-specific unit, conformance, failure-handling, and compatibility tests belong to the child proposals.
@@ -246,31 +263,40 @@ The design must preserve two invariants:
 
 Administrators are responsible for coordinating compatible KubeVirt, controller plugin, runtime, launcher, and admission versions. Component-specific version skew, protocol compatibility, and failure handling are defined by the child proposals rather than repeated here.
 
-During upgrades, `virt-operator` must preserve the admission ownership selected by the feature gate and stack registration: excluded default-stack-specific admission must not be reintroduced by reconciliation or certificate rotation, stack-agnostic admission must remain active, and administrator-managed admission resources must not be modified or removed. Administrators are responsible for upgrading their admission components to preserve the KubeVirt API contract. This separation avoids operator ownership conflicts, but does not by itself guarantee compatibility with every KubeVirt release or make switching operating modes safe.
+During upgrades, `virt-operator` must preserve the admission ownership selected by the feature gate and stack registration: excluded default-stack-specific admission must not be reintroduced by reconciliation or certificate rotation, stack-neutral admission must remain active, and administrator-managed admission resources must not be modified or removed. Starting in Alpha v2, stack-agnostic admission must also remain active for custom stacks. Administrators are responsible for upgrading their admission components to preserve the KubeVirt API contract. This separation avoids operator ownership conflicts, but does not by itself guarantee compatibility with every KubeVirt release or make switching operating modes safe.
 
 Gate transitions, changes to a selected registration, and removal or rollback of a stack while its VMs exist require an explicit policy before they can be considered supported.
 
+**Known gap:** During Alpha, compatibility with some core KubeVirt features that assume the default `virt-launcher` rendering (e.g., the Workload Updater) cannot be guaranteed. Upgrading KubeVirt may break custom-stack functionality. Identifying which core features conflict with custom virtualization stacks is ongoing work during Alpha.
+
 ## Graduation Requirements
 
-The sections above describe the intended design. Alpha implements a subset; readiness monitoring, readiness-based workload admission gating, and the admission split are deferred to beta.
+Alpha v1 introduces stack registration and custom admission through Structured Plugins. Alpha v2 completes the migration of all custom-stack extension points to Structured Plugins and splits built-in admission logic. Beta adds readiness monitoring and readiness-based VM/VMI creation gating.
 
-### Alpha
+### Alpha v1
 
 - [ ] Introduce the `PluggableVirtualizationStack` feature gate and coordinate its use with the child proposals and dependent feature gates.
 - [ ] Install the `VirtualizationStackPlugin` CRD during `virt-operator` bootstrap, before creation of the `KubeVirt` CR.
-- [ ] Define `VirtualizationStackPlugin` schema validation, administrative access, and how workloads select a registration consistently across stack components. Include an optional `status` field, left unpopulated in alpha.
+- [ ] Define `VirtualizationStackPlugin` schema validation, administrative access, and how workloads select a registration consistently across stack components. Include an optional `status` field, left unpopulated in Alpha.
 - [ ] Verify through explicit regression tests that disabling the feature gate, or enabling it without a stack registration, preserves pre-VEP behavior.
-- [ ] Implement all-or-nothing admission ownership: omit all KubeVirt admission webhooks and policies for registered custom stacks, with administrators supplying all required replacement admission through Structured Plugins.
+- [ ] When a custom stack is registered, omit installing admission webhooks for KubeVirt's stack-specific CRDs `VirtualMachineInstance`, `VirtualMachine`, `VirtualMachine.Status`, `VirtualMachineInstanceReplicaSet`, `VirtualMachinePool`, `VirtualMachineInstancePreset`, `VirtualMachineSnapshot`, `VirtualMachineRestore`, migration webhooks, and launcher Pod mutation. Retain stack-neutral admission, including admission for `KubeVirt` and plugin CRs.
+- [ ] Document that administrators must install replacement admission for their custom stack independently using the Plugin SDK, declare it in a Structured Plugins `Plugin` CR, and reference that CR from `VirtualizationStackPlugin`.
 - [ ] Verify that admission ownership is preserved through operator reconciliation, upgrades, and certificate rotation, and that administrator-managed admission resources remain untouched.
-- [ ] Document administrator responsibility for verifying all the plugin dependencies before submitting workloads; Alpha stage has no readiness controller or readiness-based workload admission gate.
-- [ ] Verify that plugins may be installed after the `KubeVirt` CR and that core installation and readiness do not depend on stack readiness.
+- [ ] Document how administrators verify plugin dependencies before submitting workloads. Alpha does not populate registration readiness or use it to gate VM/VMI creation.
+- [ ] Verify that plugins may be installed after the `KubeVirt` CR without blocking KubeVirt core installation.
 - [ ] Define supported gate transitions, registration changes, stack removal, and rollback behavior.
-- [ ] Complete the child proposals and verify one alternative stack with its admission components end to end.
+- [ ] Complete the child proposals' Alpha v1 deliverables and verify one alternative stack with its admission components end to end.
+
+### Alpha v2
+
+- [ ] Complete the migration to Structured Plugins for launcher rendering, `virt-handler` runtime hooks, and stack-specific admission. Verify that a custom stack can use all three through `VirtualizationStackPlugin.spec.pluginRefs` alone, without direct renderer or runtime configuration in the stack registration.
+- [ ] Refactor existing admission logic into stack-agnostic and default Libvirt/QEMU-specific parts for the affected resources.
+- [ ] With a custom stack registered, keep the KubeVirt admission webhooks installed and execute only their stack-agnostic logic. Decide and implement how the stack-specific logic is disabled: select the stack-agnostic implementation in `virt-api`, or move stack-specific logic to VAPs/MAPs and omit those policies for custom stacks.
+- [ ] Verify stack-agnostic admission remains active for custom stacks and default-stack-specific admission is not applied.
+- [ ] Define and verify the Alpha v1-to-v2 admission transition without admission gaps or conflicting mutation.
 
 ### Beta
 
-- [ ] Separate stack-agnostic and stack-specific admission logic. Stack-specific admission logic would be moved to VAPs/MAPs installed by the `virt-operator`, while stack-agnostic admission logic will either remain in `virt-api`-based webhook or be moved to the CRD CELs. Stack-agnostic admission would be enabled for custom stacks as well.
-- [ ] Define and verify the alpha-to-beta admission ownership transition without admission gaps or conflicting mutation.
 - [ ] Implement the virt-operator controller that monitors referenced dependencies and populates `VirtualizationStackPlugin.status`.
 - [ ] Gate VM/VMI creation on `VirtualizationStackPlugin` stack readiness, covering missing dependencies, dependency loss and recovery, and unavailable APIs without disrupting running VMs.
 - [ ] Verify that readiness reconciliation tolerates late dependency installation and does not block KubeVirt core installation or readiness.
