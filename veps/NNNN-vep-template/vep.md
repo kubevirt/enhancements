@@ -17,12 +17,13 @@ approvers:
   - "@github-handle"      # SIG chairs/leads who commit to approving the design
 
 feature-gate: FeatureName # empty value ("") only if VEP body contains explicit opt-out justification
-stage: alpha              # alpha | beta | ga — target stage for latest-milestone
+stage: alpha              # alpha | beta | ga | deprecated — target stage for latest-milestone
 latest-milestone: "v1.x"  # current (upcoming) or most recent release targeting this VEP
 milestone:                # per-stage targets; entries beyond `stage` are planned intent
   alpha: "v1.x"
   beta: "v1.x"            # omit this entry until planned; planning ahead is preferred
   ga: "v1.x"              # omit this entry until planned; planning ahead is preferred
+  # deprecated: "v1.x"    # uncomment when proposing deprecation of a feature
 
 replaces: []              # VEP numbers this supersedes, if any
 superseded-by: []         # VEP numbers that supersede this, if any
