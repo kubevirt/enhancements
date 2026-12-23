@@ -95,7 +95,11 @@ ask for them to be placed together, and the admin should supply the rest.
 
 ### Feature Gate
 
-All changes are gated behind `ManagedDRAClaims` (alpha, off by default).
+New use of the API is gated behind `ManagedDRAClaims` (alpha, off by
+default). Protections for existing VMIs do not depend on the gate: the
+admission policy, the binding annotation rules, the claim check before
+`Scheduled`, and the migration refusal.
+
 Each device type also needs its existing gate: `GPUsWithDRA`,
 `HostDevicesWithDRA`, `NetworkDevicesWithDRA`, or `CPUsWithDRA`.
 
@@ -109,9 +113,7 @@ must include them instead, so exactly one claim must provide them:
   Provisioner binding in Implementation Details), it records the claim
   entry that owns the CPUs in the `kubevirt.io/managed-claim-cpu` VMI
   annotation. It does so only if the VMI sets
-  `dedicatedCpuPlacement: true`, `CPUsWithDRA` is enabled,
-  `guestMappingPassthrough` is not set, and that entry's provisioner
-  lists a `cpu` device type.
+  `dedicatedCpuPlacement: true` and that entry's provisioner lists `cpu`.
 - **Generated:** the provisioner adds a request named `cpu`, sized as
   VEP-152 specifies, if and only if the annotation names this entry.
 - **Checked:** virt-controller creates the pod only after every managed
@@ -123,7 +125,8 @@ must include them instead, so exactly one claim must provide them:
     VEP-152's CPU capacity name set to `hostCPUs`, no `selectors`, and
     `adminAccess` unset or false. The compute container uses it, and
     virt-controller does not create its own claim.
-  - If the annotation is not set, VEP-152 applies unchanged.
+  - If the VMI is bound and the annotation is not set, VEP-152 applies
+    unchanged.
   - In either case, no other managed claim may have a `cpu` request.
   - If any of these checks fails, virt-controller emits a warning event
     and does not create the pod.
@@ -349,24 +352,34 @@ binds the VMI once, before any claim is generated:
 
 1. It waits until every referenced provisioner exists, allows the VMI's
    namespace, and fits the VMI (see Binding checks in Validation). It
-   retries when a provisioner or the Namespace changes.
+   retries when a provisioner, the Namespace, or the KubeVirt
+   configuration changes.
 2. In one write, it records each provisioner's UID in the
    `kubevirt.io/managed-claim-provisioner-uids` annotation, a JSON map
    from claim entry name to UID, and the entry that owns the CPUs in
    `kubevirt.io/managed-claim-cpu`.
 
+A VMI is bound once `kubevirt.io/managed-claim-provisioner-uids` is set.
+Provisioner controllers must wait for it before they read
+`kubevirt.io/managed-claim-cpu`.
+
 virt-api removes both annotations on VMI CREATE, so a user or a VM template
 cannot supply them. After that, only virt-controller can set them, and they
-cannot be changed.
+cannot be changed. virt-controller never syncs them from a VM template to a
+VMI, even if the cluster is configured to sync `kubevirt.io/*` annotations.
 
 A provisioner controller generates a claim only if the provisioner's
 current UID matches the recorded one, and copies it to the claim's
 `kubevirt.io/managed-claim-provisioner-uid` annotation. The provisioner's
 spec is immutable, so DeviceClasses, constraints, and CPU inclusion cannot
 change after binding. A claim generated under the recorded UID stays usable
-after the provisioner is deleted or re-created. If that claim is then
-deleted before allocation, it cannot be generated again, and the VMI does
-not start.
+after the provisioner is deleted or re-created.
+
+If the bound provisioner is gone and the claim does not exist, the claim
+can never be generated. virt-controller confirms both with live reads,
+deletes the launcher pod if there is one, and sets the VMI phase to
+`Failed`. A VM whose run strategy restarts failed VMIs then gets a new VMI,
+which binds to the new provisioner.
 
 **Claim validity:** a name derived from the UID is predictable, so it does
 not prove that a provisioner created the claim. virt-controller counts a
@@ -396,12 +409,12 @@ before the scheduler allocates it. So virt-controller checks each managed
 claim again before it sets the VMI to `Scheduled`: each claim must still
 be valid and must list the launcher pod in `status.reservedFor`. If a
 valid claim does not list it yet, virt-controller waits. If a claim is
-not valid, or is reserved for another consumer, virt-controller emits a
-warning event, deletes the pod, sets `ManagedClaimsReady` to false with
-reason `ClaimInvalid`, and sets the VMI phase to `Failed`. Its watch covers
-only labeled claims, so if a claim is missing there, virt-controller reads
-it by name to tell a replaced claim from a deleted one. Kubernetes
-does not delete a claim while its `status.reservedFor` lists a pod (the
+not valid, or is reserved only for a pod that does not belong to this VMI,
+virt-controller emits a warning event, deletes the pod, sets
+`ManagedClaimsReady` to false with reason `ClaimInvalid`, and sets the VMI
+phase to `Failed`. Its watch covers only labeled claims, so if a claim is
+missing there, virt-controller reads it by name to tell a replaced claim
+from a deleted one. Kubernetes does not delete a claim while its `status.reservedFor` lists a pod (the
 `resource.kubernetes.io/delete-protection` finalizer), so a claim cannot
 be replaced after this check. A claim the provisioner re-created still
 passes.
@@ -507,17 +520,17 @@ itself:
 | `ProvisionerNotFound` | A referenced provisioner does not exist. |
 | `ProvisionerNotAllowed` | Its `namespaceSelector` does not match the namespace. |
 | `ProvisionerIncompatible` | It fails the device type or CPU ownership check. |
-| `ProvisionerRecreated` | The bound provisioner was deleted or re-created before the claim was generated. |
-| `ClaimNotGenerated` | The VMI is bound, and the claim does not exist yet. |
+| `ProvisionerRecreated` | The bound provisioner was deleted or re-created, and the claim does not exist. The VMI fails. |
+| `ClaimNotGenerated` | The VMI is bound, and no labeled claim exists yet. If an unlabeled claim has its name, the provisioner controller reports that in an event. |
 | `ClaimInvalid` | A claim is not valid. |
 | `CPURequestMismatch` | A `cpu` request is missing, wrong, or on another claim. |
 
 | Failure | Result |
 | --- | --- |
-| A provisioner does not exist, or fails a binding check | The VMI waits, and starts without user action once the checks pass. |
+| A provisioner does not exist, or fails a binding check | The VMI waits, and starts without user action once the checks pass. If the VMI's devices do not fit the provisioner, edit and restart the VM, or re-create the provisioner. |
 | A claim cannot be generated, or no controller is running for the provisioner | The VMI waits. It starts once the controller runs and succeeds. |
 | A claim with the same name is not valid | The controller emits an event and does not touch it. The VMI does not start. Delete the claim, or restart the VM. |
-| The bound provisioner was deleted or re-created before the claim was generated | No claim is created, and the VMI does not start. Restart the VM to use the new provisioner. |
+| The bound provisioner was deleted or re-created, and the claim does not exist | The VMI fails. Its VM's run strategy decides whether a new VMI starts. |
 | A `cpu` request is missing, does not match VEP-152, or is on another claim | virt-controller emits a warning event. The VMI does not start. |
 | A claim is replaced after pod creation | virt-controller deletes the pod, and the VMI fails. |
 | A controller lacks `provision` on the provisioner | The admission policy rejects the claim. The controller retries. |
@@ -555,9 +568,6 @@ apiVersion: kubevirt.io/v1
 kind: VirtualMachineInstance
 metadata:
   name: full-topology-vm
-  annotations:
-    # Set by virt-controller, not by the user.
-    kubevirt.io/managed-claim-cpu: all-devices
 spec:
   resourceClaims:
   - name: all-devices
@@ -680,14 +690,12 @@ virt-controller wait for a claim:
 - Holding the launcher pod until its claims are valid, and referencing them
   in the pod.
 - Binding, which decides whether a namespace may use a provisioner and
-  which claim owns the CPUs. It reads `ManagedClaimProvisioner`, so that
-  CRD is in core too.
+  which claim owns the CPUs. It reads `ManagedClaimProvisioner`.
 
 Claim generation does not need core. Any controller that follows the
 contract can live in its own repository. The built-in aligner uses only
-that contract, and is in core so that the contract has a maintained
-implementation that CI tests on every change. It could move to another
-repository without an API change.
+that contract, so it could move to another repository without an API change.
+Whether the CRD and the aligner stay in core is still being discussed.
 
 ## Scalability
 
@@ -717,10 +725,11 @@ extra provisioner controller adds one, so admins should run few of them.
 
 | Component | Call | Count |
 | --- | --- | --- |
-| virt-controller | PATCH VMI, to bind it | 1 |
+| virt-controller | UPDATE VMI, for the binding and each `ManagedClaimsReady` change | About 2 |
 | Provisioner controller | CREATE ResourceClaim | M |
-| Provisioner controller | GET ResourceClaim, if the name is taken | 1 per collision |
+| Provisioner controller | GET ResourceClaim, if the name is taken | 1 per attempt |
 | virt-controller | GET ResourceClaim, if a claim disappears while the pod is pending | 1 per lost claim |
+| virt-controller | GET ManagedClaimProvisioner and ResourceClaim, before failing a VMI whose provisioner is gone | 1 each |
 
 A name collision with an unlabeled claim is not visible in the filtered
 watches. The provisioner controller finds it when CREATE fails. Retries use
@@ -731,10 +740,10 @@ only, not for status updates. Its permission check runs once per created
 claim.
 
 **Bursts:** starting 1,000 VMIs with one managed claim each, for example by
-scaling up a VM pool, adds 1,000 CREATE and 1,000 PATCH calls, next to the
-1,000 launcher pods. Client rate limits spread these out, so a burst delays
-VM starts instead of overloading the API server. A node drain has the same
-cost for each VM that restarts elsewhere.
+scaling up a VM pool, adds 1,000 claim CREATE calls and about 2,000 VMI
+writes, next to the 1,000 launcher pods. Client rate limits spread these
+out, so a burst delays VM starts instead of overloading the API server. A
+node drain has the same cost for each VM that restarts elsewhere.
 
 ## Update/Rollback Compatibility
 
@@ -748,9 +757,11 @@ first, then virt-handler, then virt-controller, and virt-api last.
   RBAC, and matches only labeled claims, which nothing creates before the
   feature is in use. With `failurePolicy: Fail`, an error can block only
   managed claims.
-- **New virt-controller, old virt-api:** an old virt-api does not run the
-  admission checks or remove user-supplied binding annotations. Admins must
-  enable the feature gate only after the upgrade completes.
+- **Old virt-api:** a virt-api that predates this feature rejects VMs and
+  VMIs that use the field, so none can be created until virt-api is
+  upgraded. Any virt-api that accepts the field also removes user-supplied
+  binding annotations. virt-api is updated last, so a new virt-api does not
+  run with an old virt-controller.
 - **New virt-controller, old virt-handler:** a node that rejoins late does
   not report managed VMIs as non-migratable. virt-controller refuses to
   create a migration target pod for them, so they are still not migrated.
@@ -777,7 +788,9 @@ first, then virt-handler, then virt-controller, and virt-api last.
 - Admission checks, binding checks, claim naming, and CPU claim ownership.
 - Rejected `cpu` requests: missing, unexpected, or with the wrong class,
   count, capacity, selectors, or `adminAccess`.
-- Migration is refused.
+- Migration is refused, also with the feature gate disabled.
+- Binding annotations from a user or VM template are removed on VMI CREATE,
+  and are never synced from a VM template.
 
 **Integration tests (envtest):** these have an API server, but no scheduler
 or DRA driver.
@@ -785,13 +798,13 @@ or DRA driver.
 - A VMI is bound, its claim is generated, and its launcher pod is created.
 - A provisioner or its controller that appears after the VMI: the VMI
   recovers.
-- A provisioner re-created before claim generation (the VMI does not
-  start), and after it (the VMI starts).
+- A provisioner re-created before claim generation (the VMI fails, and its
+  replacement starts), and after it (the VMI starts).
+- A waiting VMI recovers when the feature gate is enabled again.
 - Pre-created claims, and claims replaced while the pod is pending, are not
   used.
 - The admission policy rejects forged labels and annotations, but allows
   finalizer and owner reference updates.
-- Binding annotations from a user or VM template are removed.
 
 **E2E tests:** these need a real scheduler, and a test DRA driver that
 publishes chosen `pcieRoot` values.
@@ -821,7 +834,7 @@ None yet. The VEP is not merged.
 - GPU, host device, network, and exclusive CPU support
 - Validation, the ResourceClaim admission policy, RBAC, and failure
   reporting
-- Unit tests and mock e2e tests
+- Unit and integration tests, and e2e tests with a test DRA driver
 
 ### Beta
 
@@ -834,9 +847,7 @@ None yet. The VEP is not merged.
 
 - Lifecycle tests: VMI restart, provisioner re-creation, claim
   deletion, and claim replacement while the pod is pending
-- Upgrade tests with managed claims in use, including an old virt-api with
-  a new virt-controller. User-supplied binding annotations must be harmless
-  in that window, because the gate no longer protects it.
+- Upgrade tests with managed claims in use
 - Metrics for VMIs waiting on managed claims, by `ManagedClaimsReady`
   reason, and for how long claims take to become valid. An alert fires when
   VMIs wait too long.
