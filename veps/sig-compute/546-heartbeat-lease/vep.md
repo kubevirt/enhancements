@@ -1,13 +1,5 @@
 # VEP #546: Lease-based virt-handler heartbeat
 
-| | |
-| --- | --- |
-| Author | Vladik Romanovsky |
-| Date | 2026-11-29 |
-| Status | Draft |
-| VEP number | 546. Tracking issue: https://github.com/kubevirt/enhancements/issues/546. Directory: `veps/sig-compute/546-heartbeat-lease/vep.md`. |
-| Owning SIG | sig-compute. sig-control-plane (virt-controller, virt-operator) reviews the watch and RBAC. |
-
 ## VEP Status Metadata
 
 ### Target releases
@@ -82,7 +74,7 @@ The tick is 1 minute to 2 minutes 12 seconds. The 5-minute check is measured fro
 - Stop steady-state Node heartbeat patches. Liveness is a Lease, renewed on the current ticker.
 - Keep the request rate on the order of today's heartbeat. The win is object size and Node watch fan-out.
 - Keep `kubevirt.io/schedulable=true` as the scheduler contract. virt-handler remains the only writer of `true`.
-- Ship behind `HeartbeatLease`, Alpha, off by default. A missing Lease stays healthy, so an old virt-handler that only writes the annotation is left alone.
+- An upgrade stays schedulable. A missing Lease is healthy, and virt-handler keeps writing `kubevirt.io/heartbeat` until `Status.ObservedDeploymentID` equals `Status.TargetDeploymentID`.
 - Move mediated-device refresh off the liveness tick, with no feature gate.
 
 ## Non Goals
@@ -147,7 +139,7 @@ One Lease per node, in the install namespace virt-handler already resolved at st
 | holderIdentity | node name |
 | leaseDurationSeconds | 300, matching the 5 minute timeout |
 | renewTime | set on every successful renew |
-| owner | the Node, on create only. `controller` is true, `blockOwnerDeletion` is false |
+| ownerReferences | the Node, on create only. `controller` is true, `blockOwnerDeletion` is false |
 
 Renewal is one JSON merge patch. CREATE on 404. No GET on the steady path, and not `leaderelection.LeaderElector`: that helper owns a 2 second retry loop and GETs on every renew. There is nothing to elect.
 
