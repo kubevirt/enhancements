@@ -6,8 +6,8 @@
 
 - This VEP targeted alpha for version: v1.6 (VMI-status based design)
 - This VEP targeted alpha2 for version: v1.8 (KEP-5304 device-metadata-file based design)
-- This VEP targets beta for version: v1.9
-- This VEP targets GA for version: TBD
+- This VEP targeted beta for version: v1.9
+- This VEP targets GA for version: v1.11
 
 ### Release Signoff Checklist
 
@@ -15,7 +15,7 @@ Items marked with (R) are required *prior to targeting to a milestone / release*
 
 - [x] (R) Enhancement issue created, which links to VEP dir in [kubevirt/enhancements] (not the initial VEP PR)
 - [x] (R) Alpha target version is explicitly mentioned and approved
-- [ ] (R) Beta target version is explicitly mentioned and approved
+- [x] (R) Beta target version is explicitly mentioned and approved
 - [ ] (R) GA target version is explicitly mentioned and approved
 
 ## Overview
@@ -76,7 +76,8 @@ level of control when using Virtual Machines as they have with Containers.
 
 1. GPU devices where the DRA driver publishes required attributes in device metadata files:
    - `resource.kubernetes.io/pciBusID` for passthrough GPU 
-   - `mDevUUID` for mediated devices/vGPU (currently hardcoded in KubeVirt, will be standardized when [kubernetes/kubernetes#135552](https://github.com/kubernetes/kubernetes/issues/135552) is resolved)
+   - `mdevUUID` for mediated devices/vGPU (a KubeVirt-defined attribute name, see
+     [Required Attributes for KubeVirt](#required-attributes-for-kubevirt))
 2. DRA driver must write metadata files via the DRA Attributes Downward API (see [KEP-5304](https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/5304-dra-attributes-downward-api))
 
 ### Future Usecases
@@ -87,7 +88,7 @@ level of control when using Virtual Machines as they have with Containers.
 
 ### Unsupported Usecases (in this VEP)
 
-1. GPUs where the DRA driver does not set the required attributes (e.g., `resource.kubernetes.io/pciBusID`, `mDevUUID`) will not
+1. GPUs where the DRA driver does not set the required attributes (e.g., `resource.kubernetes.io/pciBusID`, `mdevUUID`) will not
    be supported. Drivers must publish the necessary attributes for KubeVirt to generate the libvirt domain XML.
 2. HostDevices via DRA - will be addressed in a separate VEP (HostDevicesWithDRA)
 3. NetworkDevices via DRA - will be addressed in a separate VEP (NetworkDevicesWithDRA)
@@ -246,7 +247,7 @@ for the VMI is needed instead of mentioning the resource claim inline in the dev
 The `ClaimRequest` type allows the resource claim to be referenced in the `spec.domain.devices.gpus` section.
 
 Taking a GPU as an example, we can either have a pGPU as a PCI device or a vGPU as a mediated device.
-The DRA driver publishes device attributes (e.g., `resource.kubernetes.io/pciBusID` for passthrough, `mDevUUID` for
+The DRA driver publishes device attributes (e.g., `resource.kubernetes.io/pciBusID` for passthrough, `mdevUUID` for
 mediated devices) in the metadata file mounted into the virt-launcher pod.
 
 The virt-launcher will have the logic of converting a GPU device into its corresponding domain xml. For device-plugins, it
@@ -285,10 +286,16 @@ In **alpha2 (v1.8)**, virt-launcher carries its own copy of the metadata types a
 logic in `pkg/dra/metadata/types.go` and `pkg/dra/utils.go`, mirroring the upstream
 `k8s.io/dynamic-resource-allocation/api/metadata` shape.
 
-In **beta (v1.9)**, kubevirt will drop the local copy and consume the metadata via the upstream
+The local copy remained through **beta (v1.9, v1.10)**.
+
+In **GA (v1.11)**, KubeVirt drops the local copy and consumes the metadata via the upstream
 [`k8s.io/dynamic-resource-allocation/devicemetadata`](https://pkg.go.dev/k8s.io/dynamic-resource-allocation/devicemetadata)
 consumer library, which handles path resolution, file globbing, and multi-version JSON
-stream decoding on behalf of the consumer.
+stream decoding on behalf of the consumer
+([kubevirt/kubevirt#18927](https://github.com/kubevirt/kubevirt/pull/18927)). KubeVirt
+already vendors this library at `k8s.io/dynamic-resource-allocation` v0.36. When the
+framework starts writing a newer metadata schema (for example `v1beta1`), KubeVirt picks
+it up by bumping the vendored library; the VMI API does not change.
 
 #### Required Attributes for KubeVirt
 
@@ -297,11 +304,14 @@ DRA GPU drivers that want to support KubeVirt must include the following attribu
 | Device Type | Required Attribute | JSON Path | Example |
 |-------------|-------------------|-----------|---------|
 | Passthrough GPU | `resource.kubernetes.io/pciBusID` | `requests[].devices[].attributes["resource.kubernetes.io/pciBusID"].stringValue` | `0000:65:00.0` |
-| Mediated Device (vGPU) | `mDevUUID` | `requests[].devices[].attributes["mdevUUID"].stringValue` | `aa618089-8b16-4d01-a136-25a0f3c73123` |
+| Mediated Device (vGPU) | `mdevUUID` | `requests[].devices[].attributes["mdevUUID"].stringValue` | `aa618089-8b16-4d01-a136-25a0f3c73123` |
 
-> **Note:** `mDevUUID` is not yet standardized under `resources.kubernetes.io`. See
-> [kubernetes/kubernetes#135552](https://github.com/kubernetes/kubernetes/issues/135552) for standardization discussion.
-> The attribute name may change once standardization is complete.
+> **Note:** `mdevUUID` is not standardized under `resource.kubernetes.io`. The upstream
+> standardization request,
+> [kubernetes/kubernetes#135552](https://github.com/kubernetes/kubernetes/issues/135552),
+> was closed as not planned. At GA, `mdevUUID` is part of KubeVirt's driver contract.
+> If Kubernetes later standardizes a qualified name, KubeVirt will read both names
+> (qualified first) so drivers that publish `mdevUUID` keep working.
 
 If both attributes are present on the same device, KubeVirt treats the device as a mediated
 device (UUID takes precedence), because a parent mediated device may also expose a PCI address.
@@ -326,18 +336,20 @@ For each GPU or HostDevice entry in `vmi.spec.domain.devices.{gpus,hostDevices}[
 4. Decode the JSON stream and pick the first object whose `apiVersion` is supported.
 5. Locate the single element of `requests[]` whose `name` equals the `requestName`. KubeVirt
    expects exactly one device in `devices[]` (count > 1 not supported).
-6. Extract `mDevUUID` first, then fall back to `resource.kubernetes.io/pciBusID`, and build
+6. Extract `mdevUUID` first, then fall back to `resource.kubernetes.io/pciBusID`, and build
    the appropriate libvirt domain element.
 
-In **beta (v1.9)**, steps 2-4 will be replaced by a single call to the upstream
+These steps are unchanged in beta (v1.9, v1.10).
+
+In **GA (v1.11)**, steps 2-4 are replaced by a single call to the upstream
 [`k8s.io/dynamic-resource-allocation/devicemetadata`](https://pkg.go.dev/k8s.io/dynamic-resource-allocation/devicemetadata)
 library:
 
 - Pre-existing claim: `devicemetadata.ReadResourceClaimMetadata(rc.resourceClaimName, requestName)`
 - Template-generated claim: `devicemetadata.ReadResourceClaimTemplateMetadata(rc.name, requestName)`
 
-Steps 1, 5, and 6 from alpha2 will remain in beta. The KubeVirt-local types in
-`pkg/dra/metadata/` and the decode helpers in `pkg/dra/utils.go` will be removed.
+Steps 1, 5, and 6 remain. The KubeVirt-local types in `pkg/dra/metadata/` and the decode
+helpers in `pkg/dra/utils.go` are removed.
 
 ### Webhook Changes
 
@@ -357,6 +369,13 @@ A dedicated DRA admitter validates DRA-related fields on VMI creation / update:
 7. The `(claimName, requestName)` pair must be unique across DRA devices in the VMI, so that a
    given allocated device is never consumed by two domain entries.
 
+The admitter accepts `vmi.spec.resourceClaims[]` entries that no DRA consumer in the VMI
+references. At GA, virt-controller stops passing those entries to the virt-launcher pod (see
+[Virt controller changes](#virt-controller-changes)), but admission still accepts them, so that
+specs accepted during beta keep working. Rejecting unreferenced entries at admission, as KubeVirt
+does for `spec.networks` and `spec.volumes`, is deferred to a future release
+([kubevirt/kubevirt#20183](https://github.com/kubevirt/kubevirt/issues/20183)).
+
 
 ### Virt controller changes
 
@@ -368,10 +387,26 @@ A dedicated DRA admitter validates DRA-related fields on VMI creation / update:
    are made available to virt-launcher via CDI-mounted metadata files written by the DRA driver. The
    `DRAStatusController` and the `ResourceClaim` / `ResourceSlice` informers that existed in alpha (v1.6) were
    removed as part of this transition.
-4. Starting in beta (v1.9), virt-controller will skip the `permittedHostDevices` validation for DRA-managed
-   devices. `permittedHostDevices` assumes each device can be represented by a single permitted key
-   (the device-plugin API's model), which does not fit well with the DRA API. Equivalent allow-list
-   semantics for DRA-managed devices can be added later if desired; for now, it is not supported.
+4. Starting in beta (v1.9), virt-controller skips the `permittedHostDevices` validation for DRA-managed
+   devices. A permitted-devices list does not make sense for DRA. With device plugins, the VMI names
+   the device directly (`deviceName: nvidia.com/GP102GL_Tesla_P40`), so KubeVirt can check that name
+   against the list at admission. With DRA, the device name sits behind several layers of
+   indirection, and none of them is known when the VMI is admitted:
+   1. A `DeviceClass` selects a set of devices.
+   2. A `ResourceClaim` (or template) requests devices from that class.
+   3. The scheduler picks a concrete device when it schedules the virt-launcher pod.
+   4. Only then does the device's name and attributes come from the `ResourceSlice` the driver
+      published.
+
+   Admins control which devices can be allocated by defining `DeviceClass` objects, and which
+   namespaces can use them with a `ResourceQuota` per device class
+   (`<class>.deviceclass.resource.k8s.io/devices`) or an admission policy on `ResourceClaim`s.
+   These apply to every DRA consumer, not only VMIs.
+5. Starting in GA (v1.11), virt-controller copies into `pod.spec.resourceClaims` only the
+   `vmi.spec.resourceClaims[]` entries that an enabled DRA consumer references. Before GA, it
+   copied every entry, so an unreferenced entry made Kubernetes allocate and reserve a device for
+   the virt-launcher pod that no container consumed
+   ([kubevirt/kubevirt#20183](https://github.com/kubevirt/kubevirt/issues/20183)).
 
 ### Virt launcher changes
 
@@ -380,7 +415,7 @@ A dedicated DRA admitter validates DRA-related fields on VMI creation / update:
 2. Virt-launcher globs for metadata files or parses JSON by claim name to find the allocated device attributes.
 3. Virt-launcher extracts the required attributes:
    - For passthrough GPUs: `resource.kubernetes.io/pciBusID` (e.g., "0000:65:00.0")
-   - For mediated devices (vGPU): `mDevUUID` (e.g., "aa618089-8b16-4d01-a136-25a0f3c73123")
+   - For mediated devices (vGPU): `mdevUUID` (e.g., "aa618089-8b16-4d01-a136-25a0f3c73123")
 4. Using the extracted attributes, virt-launcher generates the appropriate libvirt domain XML:
    - Passthrough GPU: uses PCI address in `<hostdev>` element
    - Mediated device: uses mdev UUID in `<hostdev>` element with `model='vfio-pci'`
@@ -634,49 +669,59 @@ as each virt-launcher pod independently reads its own GPU metadata.
 
 ## Documentation
 
-The following documentation will be provided for Alpha2/Beta:
+The user guide and the NVIDIA driver guide shipped during beta. The troubleshooting guide is
+GA work.
+
+| Document | Status | Link |
+|----------|--------|------|
+| KubeVirt user guide: GPUs with DRA | Merged (beta) | [kubevirt/user-guide#1008](https://github.com/kubevirt/user-guide/pull/1008), [`docs/compute/dra_gpu.md`](https://github.com/kubevirt/user-guide/blob/main/docs/compute/dra_gpu.md) |
+| NVIDIA DRA driver guide: KubeVirt VFIO GPU passthrough | Merged (beta) | [kubernetes-sigs/dra-driver-nvidia-gpu#1218](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/pull/1218), [`kubevirt-vfio-gpu-passthrough.md`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/main/site/content/docs/guides/gpu-allocation/kubevirt-vfio-gpu-passthrough.md) |
+| GPU driver author guide | In this VEP | [below](#gpu-driver-author-guide-making-dra-gpu-drivers-kubevirt-compatible) |
+| Troubleshooting in the KubeVirt user guide | GA (v1.11) | Not written yet |
 
 ### User Guide: Consuming GPUs via DRA in KubeVirt VMs
 
-- Prerequisites (Kubernetes version, DRA feature gates, CRI runtime requirements)
-- Creating GPU DeviceClass resources
+The user guide ([`docs/compute/dra_gpu.md`](https://github.com/kubevirt/user-guide/blob/main/docs/compute/dra_gpu.md))
+covers:
+
+- Prerequisites
+- Installing a DRA GPU driver, with the NVIDIA DRA driver as the example
 - Creating ResourceClaimTemplates for GPUs
-- Configuring VirtualMachineInstance with `spec.resourceClaims`
-- Mapping claims to GPU specifications in `spec.domain.devices.gpus`
+- Configuring a VirtualMachineInstance with `spec.resourceClaims` and mapping claims to
+  `spec.domain.devices.gpus`
+
+The NVIDIA DRA driver guide covers the driver side for KubeVirt: installing the driver with VFIO
+support, the VFIO passthrough claim template, `VfioDeviceConfig` parameters, Fabric Manager
+partitions, and troubleshooting.
 
 ### GPU Driver Author Guide: Making DRA GPU Drivers KubeVirt-Compatible
 
 GPU DRA driver authors who want their drivers to work with KubeVirt must:
 
-1. **Enable metadata exposure** using the framework helper:
+1. **Enable metadata exposure** in the kubelet plugin framework
+   (`k8s.io/dynamic-resource-allocation/kubeletplugin`) by passing the
+   `kubeletplugin.EnableDeviceMetadata(true)` option to `kubeletplugin.Start`. Drivers
+   usually tie it to a command-line flag such as `--enable-device-metadata`, so operators
+   can turn it on without a new driver image.
 
-   ```go
-   helper, err := downwardapihelper.Start(
-       ctx,
-       driver,
-       driverName,
-       kubeletOpts,
-       downwardapihelper.DeviceMetadataJSON(metadataPath, cdiRoot),
-   )
-   ```
-
-2. **Publish required attributes** in ResourceSlice device data:
+2. **Publish required attributes** in the `Metadata` field of each prepared device:
 
    | Device Type | Required Attribute | Example Value |
    |-------------|-------------------|---------------|
    | Passthrough GPU | `resource.kubernetes.io/pciBusID` | `0000:65:00.0` |
-   | Mediated Device (vGPU) | `mDevUUID` (not yet standardized) | `aa618089-8b16-4d01-a136-25a0f3c73123` |
+   | Mediated Device (vGPU) | `mdevUUID` (KubeVirt-defined, see above) | `aa618089-8b16-4d01-a136-25a0f3c73123` |
 
-3. **Verify metadata files** are written at:
-   ```
-   /var/run/dra-device-attributes/<driver-name>/<namespace>/<claim-name>/metadata.json
-   ```
+3. **Verify metadata files** are mounted in the virt-launcher compute container under
+   `/var/run/kubernetes.io/dra-device-attributes/`, in the layout described in
+   [Container-Side File Layout](#container-side-file-layout).
 
-Note: Virt-launcher will glob for metadata files at `/var/run/dra-device-attributes/*/` and extract the
-`resource.kubernetes.io/pciBusID` attribute. Drivers that don't publish this attribute
-in their ResourceSlice will not work with KubeVirt GPU passthrough.
+Drivers that publish neither attribute for a device will not work with KubeVirt GPU
+passthrough or vGPU.
 
 ### Troubleshooting Guide
+
+Planned for beta but not written; added to the KubeVirt user guide for GA (v1.11). The NVIDIA
+driver guide already has a driver-side troubleshooting section. The KubeVirt section covers:
 
 - How to verify GPU metadata files are mounted in virt-launcher
 - Common issues (missing attributes, file not found)
@@ -688,6 +733,13 @@ in their ResourceSlice will not work with KubeVirt GPU passthrough.
 - Rollback will continue to work as long as the `GPUsWithDRA` feature gate is disabled
 - If the feature is enabled, VMIs that use DRA GPUs must be deleted and the feature gate disabled before
   attempting rollback.
+- At GA (v1.11), `GPUsWithDRA` is always on and no longer read from the KubeVirt CR. Rolling back
+  from v1.11 to v1.10 keeps DRA GPU VMIs working, because the gate is beta and on by default in
+  v1.10, unless the admin had disabled it explicitly.
+- No VMI or VM spec accepted in beta is rejected at GA. A VMI with an unreferenced
+  `vmi.spec.resourceClaims[]` entry still starts on v1.11; its new virt-launcher pod no longer
+  carries that claim, so Kubernetes stops allocating a device the VM never used. Running VMIs keep
+  their existing pods until they restart or migrate.
 
 ## Functional Testing Approach
 
@@ -715,10 +767,28 @@ New code added will have optimum unit test coverage including:
 
 #### Beta E2E Tests
 
-For beta, real GPU driver integration is required. Either of the following drivers will be used:
+For beta, real GPU driver integration was planned with either of the following drivers:
 
 - **dra-example-driver**: https://github.com/kubernetes-sigs/dra-example-driver
-- **NVIDIA DRA driver**: https://github.com/NVIDIA/k8s-dra-driver
+- **NVIDIA DRA driver**: https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu
+
+What shipped instead is a simulated PCI device: a kernel module in kubevirtci creates fake PCI
+devices ([kubevirt/kubevirtci#1726](https://github.com/kubevirt/kubevirtci/pull/1726)), a test DRA
+driver publishes them, and the `[sig-compute]DRA` specs in `tests/compute/dra.go`
+([kubevirt/kubevirt#18061](https://github.com/kubevirt/kubevirt/pull/18061)) run in the
+`pull-kubevirt-e2e-k8s-1.37-sig-compute-dra-gpu` lane
+([kubevirt/project-infra#5115](https://github.com/kubevirt/project-infra/pull/5115)). They cover
+claim templates, pre-created claims, attribute selectors, `matchAttribute`, and multiple requests.
+
+#### GA E2E Tests
+
+- Converge on one driver for simulated PCI devices and use it for every DRA e2e lane.
+- Add tests with real GPUs, using the NVIDIA DRA driver in `vfio-pci` mode.
+- Upgrade test: a VM with a DRA GPU created on v1.10 keeps running across the upgrade to v1.11
+  and restarts on v1.11.
+- A test that a VMI with an unreferenced `spec.resourceClaims[]` entry starts, and its
+  virt-launcher pod has no `pod.spec.resourceClaims` entry for it
+  ([kubevirt/kubevirt#20183](https://github.com/kubevirt/kubevirt/issues/20183)).
 
 ## Implementation Phases
 
@@ -739,14 +809,21 @@ For beta, real GPU driver integration is required. Either of the following drive
 9. virt-launcher reads GPU attributes directly from mounted metadata files
 10. Update e2e tests for metadata file approach
 
-### Beta
-11. Integrate dra-example-driver or NVIDIA DRA driver for e2e testing
+### Beta (v1.9)
+11. Integrate dra-example-driver or NVIDIA DRA driver for e2e testing (shipped as a simulated PCI
+    device driver instead, see [Beta E2E Tests](#beta-e2e-tests))
 12. Create user documentation for GPU DRA
 13. Create GPU driver author documentation
 
-### GA
-14. Upgrade/downgrade tests
-15. Scale tests
+### GA (v1.11)
+14. Replace the KubeVirt-local metadata reader with `k8s.io/dynamic-resource-allocation/devicemetadata`
+    ([kubevirt/kubevirt#18927](https://github.com/kubevirt/kubevirt/pull/18927))
+15. Render only referenced `vmi.spec.resourceClaims[]` entries into the virt-launcher pod
+    ([kubevirt/kubevirt#20183](https://github.com/kubevirt/kubevirt/issues/20183))
+16. GA e2e tests (see [GA E2E Tests](#ga-e2e-tests)), including upgrade tests
+17. Scale tests (optional, not a GA blocker: virt-controller watches no DRA objects and
+    virt-launcher reads metadata from a local file, see [Scalability](#scalability))
+18. Mark `GPUsWithDRA` GA
 
 ## Feature Lifecycle Phases
 
@@ -798,7 +875,7 @@ writing an e2e test with a real GPU driver is outside the scope of alpha.
 - Update mock e2e tests for metadata file approach
 - Unit tests for metadata file parsing
 
-### Beta
+### Beta (v1.9)
 
 **Prerequisites:**
 - KEP-5304 merged and available in Kubernetes
@@ -823,8 +900,38 @@ writing an e2e test with a real GPU driver is outside the scope of alpha.
 - Evaluate user and GPU driver author experience
 - Consider additional GPU use cases (vGPU, MIG)
 
-### GA
-- Upgrade/downgrade testing
+### GA (v1.11)
+
+`GPUsWithDRA` has been beta and on by default since v1.9. The API has not changed since beta,
+and the VEPs that build on it (HostDevicesWithDRA, NetworkDevicesWithDRA, CPUsWithDRA) reuse
+`vmi.spec.resourceClaims[]` and `ClaimRequest` without modifying them.
+
+**Criteria** (tracked in [kubevirt/enhancements#10](https://github.com/kubevirt/enhancements/issues/10)):
+- Virt-launcher reads device metadata with the upstream
+  `k8s.io/dynamic-resource-allocation/devicemetadata` library, and the KubeVirt-local metadata
+  types are removed ([kubevirt/kubevirt#18927](https://github.com/kubevirt/kubevirt/pull/18927)).
+- Unreferenced `vmi.spec.resourceClaims[]` entries are not passed to the virt-launcher pod
+  ([kubevirt/kubevirt#20183](https://github.com/kubevirt/kubevirt/issues/20183)). Admission keeps
+  accepting them; rejecting them is deferred to a future release.
+- No permitted-devices list for DRA GPUs in the KubeVirt CR
+  ([kubevirt/kubevirt#15000](https://github.com/kubevirt/kubevirt/issues/15000)). It does not make
+  sense for DRA: the device name is only known after `DeviceClass` -> `ResourceClaim` -> scheduler
+  allocation -> `ResourceSlice` lookup, long after admission. Admins control which devices can be
+  allocated by defining `DeviceClass` objects, and which namespaces can use them with a
+  `ResourceQuota` per device class (`<class>.deviceclass.resource.k8s.io/devices`) or an admission
+  policy on `ResourceClaim`s. These apply to every DRA consumer, not only VMIs (see
+  [Virt controller changes](#virt-controller-changes)).
+- E2E tests run on one agreed simulated PCI device driver and on real GPUs; upgrade tests pass
+  (see [GA E2E Tests](#ga-e2e-tests)).
+
+**Dependencies:**
+- KEP-5304 is beta in Kubernetes v1.37 and targets stable in v1.38. It adds no Kubernetes feature
+  gate; drivers opt in through the kubelet plugin framework. KubeVirt GA depends only on the
+  metadata file and the consumer library, and the library decodes every schema version the
+  framework writes. KEP-5304's own GA criteria name KubeVirt as the stable consumer.
+
+**Feature Gate:**
+- `GPUsWithDRA` moves to GA: always on, and setting it in the KubeVirt CR has no effect.
 
 ## Related VEPs
 
@@ -844,7 +951,7 @@ require an API-breaking change to the types VEP-10 graduates.
 
 ### A. Multi-device DRA usage with the graduating API
 
-The following VMI spec is an example of how the API graduating in beta (v1.9)
+The following VMI spec is an example of how the API that went beta in v1.9 and graduates to GA in v1.11
 will be used with different types of devices (CPU, network and host devices).
 The example uses the Network DRA shape from
 [VEP-183](https://github.com/kubevirt/enhancements/pull/185) and the CPU DRA
@@ -1129,7 +1236,7 @@ admitter, KEP-5304 helpers).
 - KEP-5304 DRA Device Attributes Downward API:
   <https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/5304-dra-attributes-downward-api>
 - Structured parameters KEP: <https://github.com/kubernetes/enhancements/issues/4381>
-- `mDevUUID` standardization tracking issue:
+- `mdevUUID` standardization request (closed as not planned):
   <https://github.com/kubernetes/kubernetes/issues/135552>
 - NVIDIA DRA driver: <https://github.com/NVIDIA/k8s-dra-driver-gpu>
 - dra-example-driver: <https://github.com/kubernetes-sigs/dra-example-driver>
