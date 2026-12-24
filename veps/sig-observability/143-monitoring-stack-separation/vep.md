@@ -279,6 +279,7 @@ message GuestFilesystemsRequest {}
 message GuestAgentRequest       {}
 message GuestUsersRequest       {}
 message GuestGetDevicesRequest  {}
+message GuestGetDriverPackagesRequest {}
 
 message VMStatsRequest {
   DomainStatsRequest      domainStats      = 1;
@@ -287,6 +288,7 @@ message VMStatsRequest {
   GuestAgentRequest       guestAgent       = 4;
   GuestUsersRequest       guestUsers       = 5;
   GuestGetDevicesRequest  guestGetDevices  = 6;
+  GuestGetDriverPackagesRequest guestGetDriverPackages = 7;
   ...
 }
 
@@ -298,6 +300,7 @@ message VMStatsResponse {
   string   guestAgent       = 5;
   string   guestUsers       = 6;
   string   guestGetDevices  = 7;
+  string   guestGetDriverPackages = 8;
   ...
 }
 ```
@@ -315,6 +318,10 @@ and scrape paths are unchanged by such an addition.
 date and PCI device/vendor ID per device. It is Windows-only, and its payload is cached with a five
 minute time-to-live, driver information being mostly static for the life of a VM. It is added for
 [VEP #385](../385-guest-device-info/vep.md), which describes the metric built on it.
+
+`guestGetDriverPackages` carries the output of the `guest-get-driver-packages` agent command: INF
+name, version and vendor per out-of-box driver package. It is Windows-only and cached for 30
+minutes. It is added for [VEP #562](../562-guest-driver-packages/vep.md).
 
 An agent command the guest does not implement - `guest-get-devices` on a Linux guest, for example -
 must yield an empty payload and a successful response, cached for the normal time-to-live. It must
@@ -343,14 +350,15 @@ Categories are plumbed in `virt-launcher` but only executed when a caller reques
 allowlist, the presence of a guest agent and the reported agent version, so a command is only
 issued when a metric that consumes it is enabled and the guest can answer it.
 
-The controller requests seven categories in total. Two are libvirt-only, `domainStats` and
-`dirtyRate`, and reach no guest agent. The other five are the complete set of guest agent commands
+The controller requests eight categories in total. Two are libvirt-only, `domainStats` and
+`dirtyRate`, and reach no guest agent. The other six are the complete set of guest agent commands
 this feature issues:
 
 | Agent command | Agent since | Platforms | Cache | Metric consumer | Monitoring value |
 |---|---|---|---|---|---|
 | `guest-get-fsinfo` | 2.2 | Windows, Linux, FreeBSD | 5 min | `kubevirt_vmi_filesystem_capacity_bytes`, `kubevirt_vmi_filesystem_used_bytes` | Guest filesystem fill level is invisible from the host, which only sees block device usage. The sole source for alerting before a guest runs out of disk, and already shipped in `virt-handler` behind an existing alert. |
 | `guest-get-devices` | 5.2 | Windows | 5 min | `kubevirt_vmi_guest_device_driver_build_number` | VirtIO driver name, version and date per device, so operators can find Windows guests on outdated drivers. Added by [VEP #385](../385-guest-device-info/vep.md) and consumed by its alert. No libvirt equivalent exists. |
+| `guest-get-driver-packages` | 12.0 | Windows | 30 min | `kubevirt_vmi_guest_driver_package_build_number` | Out-of-box driver packages in the Driver Store, so operators can find Windows guests whose newest copy of a driver is outdated, or that carry unwanted packages. Added by [VEP #562](../562-guest-driver-packages/vep.md) and consumed by its alerts. No libvirt equivalent exists. |
 | `guest-get-host-name` | 2.10 | all | 5 min | `kubevirt_vmi_guest_hostname` | The name the guest believes it has, which is how in-guest agents and logs identify themselves and therefore the join key back to a VMI. |
 | `guest-get-timezone` | 2.10 | all | 5 min | `kubevirt_vmi_guest_timezone` | A wrong or drifting guest timezone silently misaligns in-guest timestamps against cluster metrics, a common and hard-to-diagnose cause of correlation gaps. |
 | `guest-get-users` | 2.10 | Windows, Linux | 1 min | `kubevirt_vmi_guest_user_count` | Active login sessions separate an idle VM from one in use, supporting right-sizing and unexpected-access alerting. |
@@ -391,15 +399,16 @@ of which can only remove categories. A category survives to the wire only if eve
    is requested and only the libvirt categories are. That field is populated by KubeVirt's own
    libvirt guest info poller, so the controller issues no agent command until KubeVirt has already
    confirmed a working agent. A VM with no guest agent installed therefore never receives one.
-4. **Guest OS family.** `guest-get-devices` is the one command the agent implements on Windows
-   only, and it is requested only when the reported OS id is `mswindows`. The other four are
-   requested for every guest with an agent, and all four are implemented on both Windows and Linux.
+4. **Guest OS family.** `guest-get-devices` and `guest-get-driver-packages` are the commands the
+   agent implements on Windows only, and they are requested only when the reported OS id is
+   `mswindows`. The other four are requested for every guest with an agent, and all four are
+   implemented on both Windows and Linux.
    The family is read from the same reported OS id, so a command is not sent to a guest whose OS
    cannot answer it.
 5. **Guest agent version.** `guest-get-devices` is requested only when the reported agent version
-   is 5.2 or newer. `virt-launcher` reads that version locally rather than from the guest, and
-   carries it on every stats response, so it is known before any guest command is issued and an
-   agent older than 5.2 is never asked.
+   is 5.2 or newer, `guest-get-driver-packages` only when it is 12.0 or newer. `virt-launcher` reads
+   that version locally rather than from the guest, and carries it on every stats response, so it
+   is known before any guest command is issued and an older agent is never asked.
 
 Collection runs on a 30 second interval, at most 10 nodes concurrently, with a 30 second timeout
 per node. Requests for all VMIs on a node are batched into one call to that node's `virt-handler`.
@@ -411,7 +420,7 @@ the current cycle finishes.
 
 `virt-launcher` already runs an agent poller for every VMI with a connected agent, independently
 of this feature and of whether monitoring is installed, because it populates VMI status and the
-guest agent subresources. Four of the five guest commands in use overlap with what it already
+guest agent subresources. Four of the six guest commands in use overlap with what it already
 collects, and the two paths each issue their own agent commands:
 
 | Agent command | Already collected by the poller as | Poller interval |
@@ -419,7 +428,7 @@ collects, and the two paths each issue their own agent commands:
 | `guest-get-users` | `virDomainGetGuestInfo(USERS)` | 10 s |
 | `guest-get-host-name`, `guest-get-timezone` | `virDomainGetGuestInfo(HOSTNAME, TIMEZONE)` | 120 s |
 | `guest-get-fsinfo` | `guest-get-fsinfo`, issued directly | 300 s |
-| `guest-get-devices` | not collected by the poller | n/a |
+| `guest-get-devices`, `guest-get-driver-packages` | not collected by the poller | n/a |
 
 The incremental cost is therefore small, and for `guest-get-users` the new path is an order of
 magnitude slower than the poller it duplicates. For beta the duplication is accepted rather than
