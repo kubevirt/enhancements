@@ -511,9 +511,14 @@ Users must opt in by enabling CBT. Rollback is equivalent to disabling CBT. No d
 ## Known limitations
 
 - **Live overlay addition**: Enabling CBT currently requires a VM restart because overlays cannot be inserted under a running disk yet (tracked in [RHEL-80680](https://issues.redhat.com/browse/RHEL-80680)). The `PendingRestart` state will be deprecated once live addition lands.
-- **Offline backup**: Only online (running VM) backup is supported today. Offline backup will be addressed by a separate VEP.
+- **Offline backup** requires the `OfflineIncrementalBackup` feature gate
+  in addition to `IncrementalBackup`, for more info check [VEP 401](401-offline-incremental-backup/offline-incremental-backup.md).
 - **State interruptions**: If the guest OS initiates a shutdown during backup, the backup is canceled and marked as failed because there is no way to finish cleanly before the domain disappears (pending [RHEL-8067](https://issues.redhat.com/browse/RHEL-8067)).
-- **Differential backup**: Only the latest checkpoint can serve as a base for incremental backup. Multi-checkpoint retention and the ability to back up from a specific previous checkpoint will be addressed by a separate VEP.
+  - **Differential backup** is currently unsupported, each
+    `VirtualMachineBackupTracker` retains only the latest checkpoint.
+    [VEP 399](399-multi-checkpoint/vep.md) proposes Retaining multiple
+    checkpoints and allowing users to select an earlier checkpoint as
+    the backup base.
 - **Backup teardown during node drain**: A `system-critical` migration cancels an in-progress backup, but the migration stays blocked until the backup's utility volume detaches. If teardown has not completed when `utilityVolumesTimeout` (default 150 seconds) fires, the utility volume is force-detached. Pull mode is especially sensitive here: the VMExport and exportserver pod must be torn down before the scratch PVC can detach, so a drain landing on a long-lived pull-mode backup is the likeliest path to a force-detach. Metrics are exposed to give operators visibility into how often this occurs.
 - **Orphaned overlays**: Replacing a disk's backing PVC (offline or online) can leave orphaned QCOW2 overlays on the VM state PVC with no automatic reclaim path.
 
