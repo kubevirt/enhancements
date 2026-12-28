@@ -163,10 +163,12 @@ issue not yet captured here.
 
 ## Functional Testing Approach
 
-- Be precise about test tiers used (unit, integration, functional/e2e) and which claim each
-  one covers; don't loosely call something "e2e."
-- Unit tests are a baseline requirement for new code — call out and justify any exception
-  explicitly; don't rely on higher-level tests to cover what a unit test should.
+- Be precise about test tiers used (integration, functional/e2e) and which claim each one
+  covers; don't loosely call something "e2e."
+- Unit tests are a standard part of development and do not need to be specified in a VEP —
+  only mention them when justifying an exception (skipping unit tests) or noting that a
+  scenario is covered at a lower tier rather than needing e2e. Don't rely on higher-level
+  tests to cover what a unit test should.
 - For functional/e2e coverage, assert user-facing/API-level behavior, not internals (e.g.
   domain XML) — internals violate layering.
   - e2e tests cost real CI resources: cover as much as reasonably possible in unit and
