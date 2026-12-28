@@ -138,9 +138,33 @@ Libvirt checkpoint metadata is transient and must be restored after VM restart. 
 
 ### Full backup
 
-The backup controller drives libvirt domain commands to run the QEMU backup job. A `VirtualMachineBackup` resource initiates the process.
+A `VirtualMachineBackup` resource initiates a backup,
+before starting the `QEMU` backup job, the backup controller creates a namespace-scoped
+`VirtualMachineInstanceBackup` in the `backup.kubevirt.io` API group,
+owned by the `VirtualMachineBackup`.
+
+The `VirtualMachineInstanceBackup` is named after the resolved source VM
+and references the target VMI by name and UID.
+Kubernetes object name uniqueness ensures that only one backup
+can claim a VM at a time.
+Competing backups wait until the existing `VirtualMachineInstanceBackup` is removed.
+
+If the target VMI is deleted or replaced,
+the backup controller processes the backup execution result (either failed or completed)
+already recorded in the `VirtualMachineInstanceBackup`.
+If no backup result is available, the backup is marked as `Failed`
+In both cases, the controller performs cleanup and removes the `VirtualMachineInstanceBackup` without affecting a replacement VMI.
+
+virt-handler reports the execution state, checkpoint, included volumes
+and quiesce outcome through the `VirtualMachineInstanceBackup` status.
+The backup controller watches the `VirtualMachineInstanceBackup`,
+reflects the results in the `VirtualMachineBackup` status
+and updates the tracker on success.
+It removes the `VirtualMachineInstanceBackup` after cleanup
+and persistence of the final outcome.
 
 Two modes are supported:
+
 - **Push mode**: A filesystem PVC is hot-plugged into the virt-launcher pod as a directory (see [VEP 90: Utility Volumes](https://github.com/kubevirt/enhancements/blob/main/veps/sig-storage/90-utility-volumes/vep.md)). Backup data is written directly to the PVC, then detached on completion.
 - **Pull mode**: A filesystem PVC is hot-plugged into the virt-launcher pod for scratch space. Libvirt creates a Unix domain socket exposing NBD exports. A user-facing endpoint is exposed over HTTPS for external components to read disk data and query bitmaps.
 
@@ -170,6 +194,21 @@ Backup and migration never run concurrently. Backup wins by default, and only a 
 Canceling the backup does not release the migration on its own. Both modes keep the backup PVC attached to the virt-launcher pod as a utility volume, so the migration then blocks on `migrationBlockedByUtilityVolumes` until the backup controller detaches it. That wait is bounded by `migrationConfiguration.utilityVolumesTimeout` (default 150 seconds, counted from the migration object's creation, so the time spent waiting for the cancellation is charged against the same budget). If the volume is still attached when the timeout expires, the migration itself fails.
 
 Dirty bitmaps are transferred with the disk image during migration. After migration, checkpoints are redefined for the new libvirt instance. If the VM state PVC is not shared, a new one is created. Incremental backups resume normally after redefinition.
+
+The migration controller determines whether a backup is in progress by inspecting
+the `VirtualMachineInstanceBackup` associated with the current `VMI UID`.
+For `system-critical` migrations, the migration controller requests cancellation
+by deleting the `VirtualMachineInstanceBackup`.
+A finalizer added by the backup controller at creation preserves
+the claim during cancellation.
+Upon detecting `deletionTimestamp`, the backup controller prevents execution
+if the backup has not yet started,
+or aborts the running backup job.
+If the start command is already in flight,
+the controller ensures that any resulting backup job is aborted.
+Once cancellation is confirmed,
+the backup controller marks the `VirtualMachineBackup` as `Failed`,
+performs cleanup, and removes the finalizer to release the claim.
 
 ### VMSnapshot and backup
 
@@ -271,7 +310,31 @@ Namespace-scoped CR that initiates a backup. Only one backup per VM at a time.
 
 `links` follows `VirtualMachineExport`'s `status.links` in splitting internal from external and giving each half its own `cert`. It does not reuse that API's `backups[].endpoints[]` shape: inside a `VirtualMachineBackup` the entries are volumes, and keying them by `volumeName` is what lets a client correlate them with `includedVolumes[]`.
 
+### VirtualMachineInstanceBackup CRD
+
+Namespace-scoped CR representing a single online backup execution.
+Created and managed by the backup controller and owned by the corresponding `VirtualMachineBackup`.
+Users do not need to create this resource directly.
+
+**Spec:**
+- `vmiRef`: Name and UID of the target VMI.
+
+**Status:**
+- `startTimestamp`: the timestamp when the backup started.
+- `endTimestamp`: the timestamp when the backup ended.
+- `completed`: indication that the backup has been completed.
+- `failed`: indication that the backup has failed.
+- `backupMsg`: Additional information about warnings or failures.
+- `checkpointName`: Checkpoint created for the backup.
+- `volumes`: Volumes included in the backup and their backup types.
+- `quiesceStatus`: Outcome of the filesystem freeze.
+
+The status fields are based on the existing [`VirtualMachineInstanceBackupStatus`](https://github.com/kubevirt/kubevirt/blob/0660dd14334426f53d462f4c706597f69df2df51/staging/src/kubevirt.io/api/core/v1/types.go#L2382-L2408)
+under `VMI.status.changedBlockTracking.backupStatus`.
+The `backupName` field is omitted because the owning `VirtualMachineBackup` is identified through `metadata.ownerReferences`.
+
 Push mode example:
+
 ```yaml
 apiVersion: backup.kubevirt.io/v1alpha1
 kind: VirtualMachineBackup
@@ -288,6 +351,38 @@ spec:
 status:
   checkpointName: my-backup-tracker-2025-03-03T16:13:28Z
   includedVolumes:
+    - volumeName: rootdisk
+      type: Incremental
+    - volumeName: datadisk
+      type: Full
+```
+
+The backup controller creates the following `VirtualMachineInstanceBackup`:
+
+```yaml
+apiVersion: backup.kubevirt.io/v1alpha1
+kind: VirtualMachineInstanceBackup
+metadata:
+  name: my-vm
+  namespace: ns1
+  ownerReferences:
+    - apiVersion: backup.kubevirt.io/v1alpha1
+      kind: VirtualMachineBackup
+      name: backup1
+      uid: 6f1c2a3e-8b4d-4e5f-9a0b-1c2d3e4f5a6b
+      controller: true
+      blockOwnerDeletion: true
+spec:
+  vmiRef:
+    name: my-vm
+    uid: 8d9e1f2a-3b4c-4d5e-8f6a-7b8c9d0e1f2a
+status:
+  startTimestamp: "2025-03-03T16:13:28Z"
+  endTimestamp: "2025-03-03T16:15:42Z"
+  completed: true
+  checkpointName: my-backup-tracker-2025-03-03T16:13:28Z
+  quiesceStatus: Succeeded
+  volumes:
     - volumeName: rootdisk
       type: Incremental
     - volumeName: datadisk
@@ -335,6 +430,36 @@ status:
         - volumeName: datadisk
           dataEndpoint: https://virt-exportproxy-kubevirt.apps.example.com/.../datadisk/data
           mapEndpoint: https://virt-exportproxy-kubevirt.apps.example.com/.../datadisk/map
+```
+
+The backup controller creates the following `VirtualMachineInstanceBackup`:
+
+```yaml
+apiVersion: backup.kubevirt.io/v1alpha1
+kind: VirtualMachineInstanceBackup
+metadata:
+  name: my-vm
+  namespace: ns1
+  ownerReferences:
+    - apiVersion: backup.kubevirt.io/v1alpha1
+      kind: VirtualMachineBackup
+      name: backup1
+      uid: 6f1c2a3e-8b4d-4e5f-9a0b-1c2d3e4f5a6b
+      controller: true
+      blockOwnerDeletion: true
+spec:
+  vmiRef:
+    name: my-vm
+    uid: 8d9e1f2a-3b4c-4d5e-8f6a-7b8c9d0e1f2a
+status:
+  startTimestamp: "2025-03-03T16:13:28Z"
+  checkpointName: my-backup-tracker-2025-03-03T16:13:28Z
+  quiesceStatus: Succeeded
+  volumes:
+    - volumeName: rootdisk
+      type: Incremental
+    - volumeName: datadisk
+      type: Full
 ```
 
 ### Collection of the backup
@@ -480,11 +605,35 @@ The `libnbd AIO` rows replace the synchronous `Pread` loop with `AioPread` + `Po
 
 ## Alternatives
 
+### CSI Changed Block Tracking
+
 [KEP-3314: CSI Changed Block Tracking](https://github.com/kubernetes/enhancements/tree/master/keps/sig-storage/3314-csi-changed-block-tracking) was considered as an alternative.
 
 Advantages: aligns with the Kubernetes ecosystem; backup vendors already use CSI for full backups.
 
 Disadvantages: still in early stages with no timeline for maturity; requires optional per-provider SnapshotMetadata API adoption; requires guest freeze during the full snapshot duration (vs. libvirt's quick state capture); limited flexibility in API design.
+
+### Storing backup execution state on the VMI
+
+The current implementation stores backup execution state in `VMI.status.changedBlockTracking.backupStatus`.
+This requires the backup controller
+and virt-handler to coordinate writes to the same field.
+It also couples the lifetime of the backup execution state to that of the VMI,
+potentially losing backup results if the VMI is deleted
+before the controller processes them.
+
+The proposed design follows an existing KubeVirt pattern established by `VirtualMachineInstanceMigration`,
+where a dedicated resource represents a single operation on a VMI.
+While live migration also tracks progress in `VMI.status.migrationState`,
+virt-handler reports backup execution state directly through `VirtualMachineInstanceBackup.status`.
+
+The cancellation mechanism follows the existing migration cancellation pattern
+in [migration.go](https://github.com/kubevirt/kubevirt/blob/0660dd14334426f53d462f4c706597f69df2df51/pkg/virt-controller/watch/migration/migration.go#L560-L588),
+where a deletion request signals cancellation and
+a finalizer delays resource removal until processing is complete.
+
+The trade-off for this is an additional CRD
+and the RBAC rules required to manage it.
 
 ## Scalability
 
@@ -499,6 +648,11 @@ Some storage providers provision larger volumes than requested based on their mi
 ## Update/Rollback Compatibility
 
 Users must opt in by enabling CBT. Rollback is equivalent to disabling CBT. No data migration is required.
+During rolling upgrades,
+backups initiated using `VMI.status.changedBlockTracking.backupStatus`
+must continue to be tracked until completion or cancellation.
+The transition to `VirtualMachineInstanceBackup` must preserve backup
+and migration coordination and the single-backup-per-VM guarantee.
 
 ## Functional Testing Approach
 
@@ -511,9 +665,14 @@ Users must opt in by enabling CBT. Rollback is equivalent to disabling CBT. No d
 ## Known limitations
 
 - **Live overlay addition**: Enabling CBT currently requires a VM restart because overlays cannot be inserted under a running disk yet (tracked in [RHEL-80680](https://issues.redhat.com/browse/RHEL-80680)). The `PendingRestart` state will be deprecated once live addition lands.
-- **Offline backup**: Only online (running VM) backup is supported today. Offline backup will be addressed by a separate VEP.
+- **Offline backup** requires the `OfflineIncrementalBackup` feature gate
+  in addition to `IncrementalBackup`, for more info check [VEP 401](401-offline-incremental-backup/offline-incremental-backup.md).
 - **State interruptions**: If the guest OS initiates a shutdown during backup, the backup is canceled and marked as failed because there is no way to finish cleanly before the domain disappears (pending [RHEL-8067](https://issues.redhat.com/browse/RHEL-8067)).
-- **Differential backup**: Only the latest checkpoint can serve as a base for incremental backup. Multi-checkpoint retention and the ability to back up from a specific previous checkpoint will be addressed by a separate VEP.
+  - **Differential backup** is currently unsupported, each
+    `VirtualMachineBackupTracker` retains only the latest checkpoint.
+    [VEP 399](399-multi-checkpoint/vep.md) proposes Retaining multiple
+    checkpoints and allowing users to select an earlier checkpoint as
+    the backup base.
 - **Backup teardown during node drain**: A `system-critical` migration cancels an in-progress backup, but the migration stays blocked until the backup's utility volume detaches. If teardown has not completed when `utilityVolumesTimeout` (default 150 seconds) fires, the utility volume is force-detached. Pull mode is especially sensitive here: the VMExport and exportserver pod must be torn down before the scratch PVC can detach, so a drain landing on a long-lived pull-mode backup is the likeliest path to a force-detach. Metrics are exposed to give operators visibility into how often this occurs.
 - **Orphaned overlays**: Replacing a disk's backing PVC (offline or online) can leave orphaned QCOW2 overlays on the VM state PVC with no automatic reclaim path.
 
