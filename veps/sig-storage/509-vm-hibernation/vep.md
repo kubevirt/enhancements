@@ -27,8 +27,10 @@ No targets are set yet. Tracking issue: kubevirt/enhancements#509.
 > end on a 2-node cluster (k3s, NFS storage, an 8 GiB guest running a game
 > server): repeated hibernate and resume cycles of the same guest boot, cancel,
 > save timeouts, restore failures and the release of the saved state PVC. The
-> measurements quoted below come from there. The functional tests of the
-> branch compile but did not run in kubevirtci yet.
+> measurements quoted below come from there. The changes of December 2026
+> (see [Implementation History](#implementation-history)) came after that run
+> and are not in the implementation PR yet. The functional tests of the branch
+> compile but did not run in kubevirtci yet.
 >
 > This VEP and its implementation were written with AI assistance (Claude,
 > Anthropic) under the author's direction; see the AI disclosure in the VEP PR.
@@ -56,12 +58,36 @@ KubeVirt can pause a VM, but a paused VM still holds its memory, CPU
 reservation and node. KubeVirt snapshots only cover disks. There is no way to
 release all resources of a VM while keeping its running state.
 
+A faster cold start helps, but only with the part before the application
+starts. The start path of the game server guest measured below was optimized
+too, from 50 s to 19 s until the server answers. What is left:
+
+| Part of the cold start | Time |
+|---|---|
+| KubeVirt (VMI, pod, virt-launcher, QEMU) | ~3.5 s |
+| Firmware, kernel and user space of the guest | ~3.3 s |
+| The JVM loading the application | ~12 s |
+
+So with an instant VM start, this guest would still need about 12 s. Resuming
+it takes 5 to 7 s when its state is on fast storage (see
+[Performance](#performance)). A resume also keeps what is in memory, such as
+sessions, caches and unsaved work, which no boot can.
+
+Both improve together: a resume goes through the same pod, virt-launcher and
+libvirt start as a boot, so a faster VM start also makes a resume faster.
+
 Related upstream discussions:
 
 - [kubevirt/kubevirt#18054](https://github.com/kubevirt/kubevirt/issues/18054)
   proposes memory snapshots via QEMU migration to a file on a dynamically
   provisioned PVC.
 - [kubevirt/kubevirt#17242](https://github.com/kubevirt/kubevirt/issues/17242)
+- [kubevirt/enhancements#66](https://github.com/kubevirt/enhancements/pull/66),
+  an earlier hibernation VEP that was closed for inactivity. Its review asked
+  for enough space for the state (see [Save](#save)), for timeouts, so that a
+  hibernation cannot block other operations (see
+  [Stuck hibernations](#stuck-hibernations)), and for a declarative API (see
+  [Open questions](#open-questions)).
 
 ## Goals
 
@@ -96,8 +122,8 @@ Related upstream discussions:
 ## User Stories
 
 - As a game server host, I hibernate a server once the last player leaves and
-  resume it when a player connects, in a few seconds instead of a 30 to 45
-  second cold start of a modded JVM server.
+  resume it when a player connects, in 5 to 7 seconds instead of a cold start
+  of 19 seconds or more.
 - As a CI platform, I keep pre-warmed runner VMs hibernated and resume one per
   job.
 - As a VM owner, I release the resources of a VM I am not using without
@@ -179,9 +205,10 @@ hibernated, and starting a VM whose resume failed (`RestoreFailed`) is
 refused until the saved state is discarded. Both subresources are added to
 the `kubevirt.io:edit` and `kubevirt.io:admin` cluster roles, and so to the
 `kubevirt-operator` cluster role too: Kubernetes refuses to let the operator
-create or update a role granting more than it holds itself. A deployment
-that only swaps the operator image, keeping an older install manifest, stalls
-on that error.
+create or update a role granting more than it holds itself. The same goes for
+the `get` on persistent volumes that virt-controller needs (see
+[Node placement](#node-placement)). A deployment that only swaps the operator
+image, keeping an older install manifest, stalls on that error.
 
 ```go
 type HibernateOptions struct {
@@ -274,8 +301,10 @@ the save and restore. They are not meant to graduate as is:
 ### Save
 
 1. virt-api validates the request: the VMI runs, is not migrating and is not
-   resuming. The VM has no pending `RestartRequired` changes, the VMI has no
-   hotplugged volumes, its disks persist across a stop (no `containerDisk`
+   resuming. The VM has no pending `RestartRequired` changes and no snapshot
+   in progress, the VMI has no hotplugged volumes and no liveness probe other
+   than `guestAgentPing` (the guest is paused while it is saved, and the probe
+   would kill it), its disks persist across a stop (no `containerDisk`
    other than a CD-ROM, `emptyDisk` or `ephemeral` volume, whose writes live
    in the launcher pod), it has no vTPM, persistent EFI variables, GPU, host
    device or SR-IOV interface (rejected explicitly in alpha, whatever the
@@ -285,7 +314,10 @@ the save and restore. They are not meant to graduate as is:
    `DisksNotLiveMigratable` is accepted: the disks are not copied, and the VM
    is stopped before they are used anywhere else.
 2. The VM controller records what the state is only valid with (see
-   [Consistency](#consistency)) and creates the PVC: `ReadWriteOnce`,
+   [Consistency](#consistency)). It fails the hibernation when CPU, memory or
+   network interfaces were hotplugged (see
+   [Interactions with other features](#interactions-with-other-features)).
+   Then it creates the PVC: `ReadWriteOnce`,
    filesystem mode, owned by the VM, annotated with the node the VMI runs on,
    and sized for the plugged guest memory plus 2% and 512 MiB for the device
    state, the mapped-ram bitmap and alignment, divided by 0.94 for the
@@ -312,7 +344,10 @@ the save and restore. They are not meant to graduate as is:
    shutoff reason `saved`. QEMU inactivates and flushes its block devices when
    the migration completes, so the disks are consistent with the state. A
    failed save resumes the guest. virt-launcher does not resume a domain that
-   is paused by an ongoing save.
+   is paused by an ongoing save. A guest whose file systems are frozen, e.g.
+   for a snapshot, is not saved like that, since nobody would thaw it after the
+   resume: virt-launcher first waits for the thaw, within the timeout of the
+   save, and refuses to freeze the guest from the start of the save on.
 6. virt-handler reports `Saved` on the VMI only once the domain is shut off
    with the reason `saved`, which libvirt sets only after a successful save.
    That reason already moves the VMI to `Succeeded`.
@@ -405,10 +440,12 @@ write to it.
 - **Incomplete requests.** virt-api records the hibernation in the status,
   then switches the run strategy to `Halted` in the spec: two writes that
   cannot be atomic. The VM controller does not arm a save before both are
-  done. If the second write fails, virt-api withdraws the request with a patch
-  that only tests the phase, the PVC name and the source VMI and sets
-  `discard`, so it does not depend on what the controller already added; the
-  controller also cancels a request whose stop did not follow within 30 s.
+  done, and the second write only applies while the request is still pending
+  and not cancelled, so that a cancel in between never stops the VM. If the
+  second write fails, virt-api withdraws the request with a patch that only
+  tests the phase, the PVC name and the source VMI and sets `discard`, so it
+  does not depend on what the controller already added; the controller also
+  cancels a request whose stop did not follow within 30 s.
 - **Timeouts.** A `Pending` hibernation that did not start saving within 10
   minutes of the request (`savedState.requestTimestamp`) is cancelled, even
   if its PVC was never created, e.g. because of a ResourceQuota. virt-launcher
@@ -538,11 +575,15 @@ A resuming VMI that no node can run (no CPU-compatible node, storage pinned to
 a full node) stays `Restoring`, with the scheduling failure in
 `savedState.message`. A discard stops it if it did not commit to the restore
 yet, and the VM boots. Without a discard, the VM controller gives up on a VMI
-that did not commit within 10 minutes of its creation: it stops it and moves to
-`RestoreFailed`, keeping the state. A VMI that committed is never given up on,
-whatever the time loading the state takes on slow storage; past the saving
-timeout of the VM, the message reports that the resume takes long. A discard
-while the state is being loaded waits for the result.
+that did not commit within 10 minutes of its creation: it stops it and moves
+to `RestoreFailed`, keeping the state. The phase only moves once the VMI is
+being deleted and did not commit. When the deletion fails, because
+virt-handler committed first or for any other reason, the VM stays
+`Restoring`: as long as the guest may still run, its state is never offered
+for another resume. A VMI that committed is never given up on, whatever the
+time loading the state takes on slow storage; past the saving timeout of the
+VM, the message reports that the resume takes long. A discard while the state
+is being loaded waits for the result.
 
 #### The restore source
 
@@ -574,12 +615,24 @@ controller. A migration target never resumes from the state.
 
 ### Node placement
 
-A state can only resume on a node whose CPU can run the saved guest CPU. For
-host-model CPUs, the VM controller records the host-model CPU and its required
-features from the labels of the source node, as the migration controller does
-for a migration target pod. It adds them to the node selector of the resuming
-VMI. All other placement constraints come from the VM spec, which cannot
-change (see below).
+A state can only resume on a node whose CPU can run the saved guest CPU. The VM
+controller records what such a node needs, as the migration controller does for
+a migration target pod, and adds it to the node selector of the resuming VMI:
+
+- for every CPU model, the CPU vendor of the source node, since CPU state cannot
+  move between vendors;
+- for host-model, the host-model CPU and the required features the guest
+  started with. A VMI that was migrated or resumed before still has the CPU of
+  its first node, so they come from the node selector of its launcher pod, and
+  from the labels of the source node otherwise;
+- for host-passthrough, the same host CPU and features as the source node.
+
+The node must also be able to attach the state. Its PVC is hot plugged, so the
+scheduler does not see it when it places the launcher pod. The VM controller
+adds the required node affinity of the persistent volume, e.g. its zone or its
+node, to the resuming VMI. All other placement constraints come from the VM
+spec, which cannot change (see below). The live update of the node selector and
+the affinity of a VMI waits until the launcher pod of a resuming VMI is created.
 
 The resuming VMI also gets a preferred node affinity (weight 100, `matchFields`
 `metadata.name`) for the node the state was saved on, recorded in the
@@ -626,7 +679,8 @@ a PVC of the namespace of the VM:
   PVCs in the namespace.
 - Only the VM controller may create a VMI resuming from a saved state: the
   VMI admission rejects `spec.savedStateSource` from any other requester,
-  including other KubeVirt components, and the VM controller only resumes
+  including other KubeVirt components, the templates of VMs, pools and replica
+  sets may not set it either, and the VM controller only resumes
   from a PVC it provisioned for the VM (owned by the VM and labeled as a
   saved state). A user cannot point a VMI at another PVC of the namespace.
 - Someone who can write the PVC can tamper with the state, which QEMU loads
@@ -641,7 +695,8 @@ a PVC of the namespace of the VM:
 - Named `<vm>-saved-state-<first 8 characters of the VMI UID>-<5 random
   characters>`, so that a new hibernation, or a retry on the same VMI, never
   reuses a PVC of a previous one that is still terminating.
-- Labeled `kubevirt.io=hibernation` and `kubevirt.io/vm=<vm>`.
+- Labeled `kubevirt.io=hibernation` and `kubevirt.io/vm=<vm>`, shortened with a
+  hash for a VM name longer than a label value.
 - Deleted after a resume or a failure or cancel, once detached from the VMI
   that saved to it or resumed from it, on `discardsavedstate`, or as stale
   when another hibernation of the VM supersedes it. A failed restore keeps it
@@ -739,8 +794,14 @@ Trade-offs:
 - Hibernating a VMI with hotplugged volumes is rejected in alpha. The VM would
   start without the hotplugged disks attached, so the restored device state
   would not match.
-- CPU and memory hotplug are live updates of the VM template, so they are part
-  of the spec hash and survive a hibernation consistently.
+- Hibernating a VMI with hotplugged CPU, memory or network interfaces is
+  rejected in alpha; it can hibernate again after a restart. The resuming VMI is
+  created from the VM template, so it would get another vCPU maximum, boot
+  memory or device layout than the saved guest, which libvirt refuses.
+- A guest agent ping probe reports a guest that is being saved or resumed as
+  healthy. Other liveness probes are rejected (see [Save](#save)).
+- A VM with a snapshot in progress cannot hibernate, and a snapshot that starts
+  while a hibernation is `Pending` delays the save until the guest is thawed.
 - Network: the guest keeps its MAC addresses. With `masquerade` on the pod
   network, the guest IP does not change. `bridge` on the pod network makes the
   VMI not live migratable (unless allowed by annotation), so hibernation
@@ -779,6 +840,10 @@ status:
 
 ## Alternatives
 
+- **Only making the cold start faster** does not shorten the start of the
+  application and does not keep its state (see [Motivation](#motivation)).
+- **A pool of running or paused VMs** starts fast, but holds the memory this VEP
+  wants to release, and its VMs do not have the state of the VM a user left.
 - **libvirt managed save** (`virDomainManagedSave`) keeps the image in
   libvirt's state directory, which lives in the ephemeral launcher pod, and
   cannot be pointed to a PVC.
@@ -810,7 +875,8 @@ from outside. It reuses utility volumes, which already exist for memory dumps.
 ## Scalability
 
 - One PVC per hibernated VM, holding at most the plugged guest memory.
-- One Node GET per hibernation in the VM controller, to record the CPU labels.
+- One Node GET and one pod LIST per hibernation in the VM controller, to record
+  the CPU of the guest, and one PersistentVolume GET per resume.
 - Hibernating many VMs at once loads the storage like as many migrations to
   storage. There is no rate limit in alpha.
 
@@ -899,6 +965,13 @@ from outside. It reuses utility volumes, which already exist for memory dumps.
   the state is dropped, the vCPU enable order is restored, and VMs with
   ephemeral disks are rejected.
 - 2026-11: proposed as this VEP; implementation PR kubevirt/kubevirt#19816.
+- 2026-12: review fixes. An abandoned resume only ends once its VMI is being
+  deleted, so a used state is never resumed again; the resume follows the
+  topology of the state's volume, the CPU vendor and the CPU the guest started
+  with; a guest is never saved with frozen file systems; hotplugged CPU, memory
+  and interfaces, and liveness probes that would kill a paused guest, are
+  rejected; timeouts no longer depend on another event; the replica set
+  template cannot set the saved state source.
 
 ## Graduation Requirements
 
@@ -912,7 +985,7 @@ from outside. It reuses utility volumes, which already exist for memory dumps.
 
 ### Beta
 
-- [ ] Hotplugged volumes
+- [ ] Hotplugged volumes, CPU, memory and network interfaces
 - [ ] Metrics: save and resume durations, state sizes, failed and cancelled
   hibernations (e.g. `kubevirt_vm_hibernation_save_duration_seconds`,
   `kubevirt_vm_hibernation_restore_duration_seconds`,
@@ -933,7 +1006,8 @@ from outside. It reuses utility volumes, which already exist for memory dumps.
 1. Should the state carry an integrity digest checked before resuming (see
    [Security and trust model](#security-and-trust-model))?
 2. Should hibernation be a run strategy (e.g. `runStrategy: Hibernated`)
-   instead of a subresource plus `Halted`?
+   instead of a subresource plus `Halted`? The review of
+   kubevirt/enhancements#66 preferred a declarative API that fits GitOps.
 3. Where should the tuning knobs live: KubeVirt CR, API options or
    annotations?
 4. Should KubeVirt shrink the guest memory (balloon) before saving?
