@@ -29,8 +29,8 @@ No targets are set yet. Tracking issue: kubevirt/enhancements#509.
 > save timeouts, restore failures and the release of the saved state PVC. The
 > measurements quoted below come from there. The changes of December 2026
 > (see [Implementation History](#implementation-history)) came after that run
-> and are not in the implementation PR yet. The functional tests of the branch
-> compile but did not run in kubevirtci yet.
+> and have unit tests only. The functional tests of the branch compile but did
+> not run in kubevirtci yet.
 >
 > This VEP and its implementation were written with AI assistance (Claude,
 > Anthropic) under the author's direction; see the AI disclosure in the VEP PR.
@@ -197,18 +197,18 @@ feature gate, since the state is saved to a utility volume.
 | `PUT virtualmachines/{name}/discardsavedstate` | none | Deletes the saved state; the next start boots. Also cancels a `Pending` hibernation, which keeps the VM running |
 
 Resuming needs no new subresource: starting a hibernated VM resumes it
-(`virtctl start`, `runStrategy: Always`, …). Starting a VM whose hibernation
-is still `Pending` cancels the hibernation, like `discardsavedstate`: the user
-asks for the VM to run, and it still runs. Starting it while its state is
-being saved (`Saving`) is refused with a message to start it again once it is
-hibernated, and starting a VM whose resume failed (`RestoreFailed`) is
-refused until the saved state is discarded. Both subresources are added to
-the `kubevirt.io:edit` and `kubevirt.io:admin` cluster roles, and so to the
+(`virtctl start`, `runStrategy: Always`, …). Starting a VM whose hibernation is
+still `Pending` cancels the hibernation, like `discardsavedstate`: the user
+asks for the VM to run, and it still runs. Starting it while its state is being
+saved (`Saving`) is refused with a message to start it again once it is
+hibernated, and starting a VM whose resume failed (`RestoreFailed`) retries the
+resume (see [Restore failures](#restore-failures)). Both subresources are added
+to the `kubevirt.io:edit` and `kubevirt.io:admin` cluster roles, and so to the
 `kubevirt-operator` cluster role too: Kubernetes refuses to let the operator
 create or update a role granting more than it holds itself. The same goes for
-the `get` on persistent volumes that virt-controller needs (see
-[Node placement](#node-placement)). A deployment that only swaps the operator
-image, keeping an older install manifest, stalls on that error.
+the `get` on persistent volumes that virt-controller needs (see [Node
+placement](#node-placement)). A deployment that only swaps the operator image,
+keeping an older install manifest, stalls on that error.
 
 ```go
 type HibernateOptions struct {
@@ -301,8 +301,9 @@ the save and restore. They are not meant to graduate as is:
 ### Save
 
 1. virt-api validates the request: the VMI runs, is not migrating and is not
-   resuming. The VM has no pending `RestartRequired` changes and no snapshot
-   in progress, the VMI has no hotplugged volumes and no liveness probe other
+   resuming. The VM has no pending `RestartRequired` changes, no pending start
+   or stop request and no snapshot in progress, the VMI has no hotplugged
+   volumes, no volume named like the ones below, and no liveness probe other
    than `guestAgentPing` (the guest is paused while it is saved, and the probe
    would kill it), its disks persist across a stop (no `containerDisk`
    other than a CD-ROM, `emptyDisk` or `ephemeral` volume, whose writes live
@@ -315,26 +316,28 @@ the save and restore. They are not meant to graduate as is:
    is stopped before they are used anywhere else.
 2. The VM controller records what the state is only valid with (see
    [Consistency](#consistency)). It fails the hibernation when CPU, memory or
-   network interfaces were hotplugged (see
-   [Interactions with other features](#interactions-with-other-features)).
-   Then it creates the PVC: `ReadWriteOnce`,
-   filesystem mode, owned by the VM, annotated with the node the VMI runs on,
-   and sized for the plugged guest memory plus 2% and 512 MiB for the device
-   state, the mapped-ram bitmap and alignment, divided by 0.94 for the
-   reserved blocks and metadata of the file system (like the default file
-   system overhead of CDI). A save that runs out of space fails with a message
-   naming the PVC as too small and its free space, and the VM keeps running. It hot plugs the PVC
-   into the VMI as a `SavedState` utility volume named `saved-state-target`,
-   reusing the utility volume plumbing of memory dumps.
+   network interfaces were hotplugged (see [Interactions with other
+   features](#interactions-with-other-features)), or when it cannot tell which
+   nodes can resume the state (see [Node placement](#node-placement)). Then it
+   creates the PVC: `ReadWriteOnce`, filesystem mode, owned by the VM,
+   annotated with the node the VMI runs on, and sized for the plugged guest
+   memory plus 2% and 512 MiB for the device state, the mapped-ram bitmap and
+   alignment, divided by 0.94 for the reserved blocks and metadata of the file
+   system (like the default file system overhead of CDI). A save that runs out
+   of space fails with a message naming the PVC as too small and its free
+   space, and the VM keeps running. It hot plugs the PVC into the VMI as a
+   `SavedState` utility volume named `saved-state-target`, reusing the utility
+   volume plumbing of memory dumps.
 3. While the hibernation is `Pending` or `Saving`, the VM controller does not
    delete the VMI, whatever the run strategy asks for, within the limits of
    [stuck hibernations](#stuck-hibernations).
 4. Once the volume is mounted, virt-handler commits to the save by persisting
    `Saving` on the VMI status, and only then sends the new `SaveVirtualMachine`
    RPC (see [Stuck hibernations](#stuck-hibernations) for why). virt-launcher
-   takes a save once; a failed save is reported, never retried. The state file is named after the PVC, `domain-<12 hex digits of the
-   SHA-256 of the PVC name>.save`, which identifies the save (see
-   [Hibernating a resumed VM](#hibernating-a-resumed-vm)). virt-launcher calls
+   takes a save once; a failed save is reported, never retried. The state file
+   is named after the PVC, `domain-<12 hex digits of the SHA-256 of the PVC
+   name>.save`, which identifies the save (see [Hibernating a resumed
+   VM](#hibernating-a-resumed-vm)). virt-launcher calls
    `virDomainSaveParams` in the background with
    `image_format=sparse` (QEMU `mapped-ram` + `multifd`),
    `parallel.channels=N` and `VIR_DOMAIN_SAVE_BYPASS_CACHE` (QEMU
@@ -347,7 +350,9 @@ the save and restore. They are not meant to graduate as is:
    is paused by an ongoing save. A guest whose file systems are frozen, e.g.
    for a snapshot, is not saved like that, since nobody would thaw it after the
    resume: virt-launcher first waits for the thaw, within the timeout of the
-   save, and refuses to freeze the guest from the start of the save on.
+   save, and refuses to freeze the guest from the start of the save on. Once
+   virt-launcher froze the guest, only the guest agent reporting it thawed
+   counts, so a guest that was paused while frozen is not saved either.
 6. virt-handler reports `Saved` on the VMI only once the domain is shut off
    with the reason `saved`, which libvirt sets only after a successful save.
    That reason already moves the VMI to `Succeeded`.
@@ -404,19 +409,22 @@ The hold on the stop must not last forever, and a hibernation that does not
 complete must leave the guest running and the state PVC alone while QEMU may
 write to it.
 
-- **Cancel and the start of the save serialize on the VMI.** The VM
-  controller arms a save by hot plugging the target volume; virt-handler may
-  then commit to it. virt-handler commits by persisting `Saving` on the VMI
-  status (a full update with the resource version it saw the armed volume
-  with) and only asks virt-launcher to save once that is persisted. The VM
-  controller cancels by unplugging the volume in a JSON patch that tests the
-  resource version of the VMI it saw without a commit. Whichever writes first
-  wins and the other one fails: either the save never starts, or the cancel
-  sees the commit and lets the hibernation go on, reporting that it could not
-  be cancelled. A hibernation is only marked cancelled once its save is
-  disarmed. The VMI status of a save that was lost is rebuilt from the domain
-  metadata of virt-launcher, so a completed save is never mistaken for a VMI
-  that stopped on its own.
+- **Cancel and the start of the save serialize on the VMI.** The VM controller
+  arms a save by hot plugging the target volume; virt-handler may then commit
+  to it. virt-handler commits by persisting `Saving` on the VMI status (a full
+  update with the resource version it saw the armed volume with) and only asks
+  virt-launcher to save once that is persisted. The VM controller cancels by
+  unplugging the volume in a JSON patch that tests the resource version of the
+  VMI it saw without a commit. Whichever writes first wins and the other one
+  fails: either the save never starts, or the cancel sees the commit and lets
+  the hibernation go on, reporting that it could not be cancelled. A
+  hibernation is only marked cancelled once its save is disarmed, which the VM
+  controller checks with a live read of the VMI, since the answer to the patch
+  that armed it may have been lost. If the VMI nevertheless committed to the
+  save, the hibernation goes from `Failed` back to `Saving`: a committed save
+  is never detached or deleted. The VMI status of a save that was lost is
+  rebuilt from the domain metadata of virt-launcher, so a completed save is
+  never mistaken for a VMI that stopped on its own.
 - **Cancel.** `discardsavedstate`, or a start, is accepted while the
   hibernation is `Pending`. The VM keeps running (see the roll back below),
   the PVC is deleted, and once it is gone `status.savedState` is removed. A
@@ -458,8 +466,10 @@ write to it.
   held and the PVC attached until virt-launcher reports the end of the save or
   the VMI, and so QEMU, is gone. An unresponsive virt-launcher fails the VMI,
   which ends the hibernation; a guest paused by a stuck save is never stopped
-  by the hibernation. A save virt-launcher never took within 2 minutes of the
-  commit is reported failed by virt-handler.
+  by the hibernation. virt-launcher refuses a save that is requested more than 2
+  minutes after the commit, and virt-handler stops asking then. It reports the
+  save failed a minute later, and only once virt-launcher answers that it never
+  took the save: a lost answer does not turn a running save into a failed one.
 - **Deletion.** A VM being deleted holds nothing: its VMI is stopped right
   away, whatever the phase of the hibernation, and the saved state PVC, owned
   by the VM, is garbage collected with it.
@@ -530,9 +540,12 @@ created: a failed creation (quota, webhook timeout) keeps the state `Saved`,
 and the next attempt resumes from it. virt-handler commits to the restore once
 the source volume is mounted, by persisting `Restoring` on the VMI status in
 the same update as the mount, and only then starts the domain. Until that
-commit the guest cannot have run: a resuming VMI that stops before it keeps
-the saved state (`Saved` again), while one that stops after it without a
-result may have run the guest, so its state is discarded (`Failed`). The VM
+commit the guest cannot have run: a resuming VMI that stops before it keeps the
+saved state (`Saved` again, or `RestoreFailed` for a VM that runs once, whose
+VMI would stay and block the next start), while one that stops after it without
+a result may have run the guest, so its state is discarded (`Failed`). A VMI
+that ran without the commit, e.g. one started by a virt-handler that predates
+hibernation, booted without the state, which is discarded too. The VM
 controller also keeps a VMI that reported the result of its restore until the
 VM recorded it, so that a lost status update never discards a valid state.
 
@@ -550,23 +563,26 @@ shows the printable status `ResumeFailed`, and does not start a new VMI on its
 own, whatever the run strategy. The guest never ran, so the disks still match
 the saved state. Retry policy: there is no automatic retry; a start request
 retries the resume once (the state goes back to `Saved`), for transient
-failures such as an I/O error or a node that came back, and
-`discardsavedstate` lets the VM boot (immediately with `runStrategy: Always`).
-The VMI that failed to resume is kept for inspection until then; once the
-resume is retried or the state discarded, the VM controller replaces it like
-a VMI that never started, whatever the run strategy: `Once` and `Manual`
-would otherwise keep the final VMI and never start again. The retry records
-the VMI it supersedes (`supersededUID`, and clears `restoreUID`), and only
-that VMI is replaced: a `Saved` state also follows a lost update of the VM
-status recording the creation of a restore VMI, whose failure must be
-recorded, not retried, or the VM would retry on its own while the update
-fails. A restore VMI with a result the VM does not record yet, whether
-`Restoring` or `Saved` after such a lost update, holds every run strategy
-until the result is recorded. A start retries
-the resume of a VM that always runs, reruns on failure or runs once without
-changing its spec, and sends the usual start request for a manual one.
-An operator that falls back to a cold boot discards; one that wants to try
-another node starts again.
+failures such as an I/O error or a node that came back, and `discardsavedstate`
+lets the VM boot: immediately with `Always`, `RerunOnFailure` and `Once`, and
+with `Manual` when the discard came while the VM was resuming, otherwise on its
+next start. With `Once` and `Manual`, the VMI that failed to resume is kept for
+inspection until then, while `Always` and `RerunOnFailure` delete it like any
+failed VMI; the reason stays in `savedState.message`. Once the resume is
+retried or the state discarded, the VM controller replaces it like a VMI that
+never started, whatever the run strategy: `Once` and `Manual` would otherwise
+keep the final VMI and never start again. The retry records the VMI it
+supersedes (`supersededUID`, and clears `restoreUID`), and only that VMI is
+replaced: a `Saved` state also follows a lost update of the VM status recording
+the creation of a restore VMI, whose failure must be recorded, not retried, or
+the VM would retry on its own while the update fails. A restore VMI with a
+result the VM does not record yet, whether `Restoring` or `Saved` after such a
+lost update, holds every run strategy until the result is recorded. A start
+retries the resume without changing the spec: one status patch moves the state
+back to `Saved` and adds the start request. A stop the user requested while the
+VM was resuming wins over a new start: the VM stays stopped. An operator that
+falls back to a cold boot discards; one that wants to try another node starts
+again.
 
 With the feature gate off, a VM in `RestoreFailed` boots and its saved state
 is discarded, as for any boot without the state.
@@ -575,27 +591,28 @@ A resuming VMI that no node can run (no CPU-compatible node, storage pinned to
 a full node) stays `Restoring`, with the scheduling failure in
 `savedState.message`. A discard stops it if it did not commit to the restore
 yet, and the VM boots. Without a discard, the VM controller gives up on a VMI
-that did not commit within 10 minutes of its creation: it stops it and moves
-to `RestoreFailed`, keeping the state. The phase only moves once the VMI is
-being deleted and did not commit. When the deletion fails, because
-virt-handler committed first or for any other reason, the VM stays
-`Restoring`: as long as the guest may still run, its state is never offered
-for another resume. A VMI that committed is never given up on, whatever the
-time loading the state takes on slow storage; past the saving timeout of the
-VM, the message reports that the resume takes long. A discard while the state
-is being loaded waits for the result.
+that did not commit within 10 minutes of its creation: it stops it and moves to
+`RestoreFailed`, keeping the state. The phase only moves once the VMI is being
+deleted and did not commit. When the deletion fails, because virt-handler
+committed first or for any other reason, the VM stays `Restoring`: as long as
+the guest may still run, its state is never offered for another resume. A disk
+PVC that was replaced meanwhile counts as a discard (see [the restore
+source](#the-restore-source)). A VMI that committed is never given up on,
+whatever the time loading the state takes on slow storage; past the saving
+timeout of the VM, the message reports that the resume takes long. A discard
+while the state is being loaded waits for the result.
 
 #### The restore source
 
 Kubernetes protects a PVC from deletion while a pod uses it
 (`kubernetes.io/pvc-protection`), and the volumes of a pod cannot change. A
 state PVC mounted as a volume of the launcher pod would stay, `Terminating`,
-with the whole state file, as long as the resumed VM runs. So the VM
-controller hot plugs the PVC into the resuming VMI as the `SavedState` utility
-volume `saved-state-source`, right after creating it, and virt-handler waits
-for the volume to be mounted before it starts the domain. Once the VM is
-`Restored`, the controller unplugs the volume and deletes the PVC, which is
-gone seconds after the resume. A failed restore keeps it.
+with the whole state file, as long as the resumed VM runs. So the VM controller
+hot plugs the PVC into the resuming VMI as the `SavedState` utility volume
+`saved-state-source`, and virt-handler waits for the volume to be mounted
+before it starts the domain. Once the VM is `Restored`, the controller unplugs
+the volume and deletes the PVC, which is gone seconds after the resume. A
+failed restore keeps it.
 
 The VM controller creates the resuming VMI with the volume already in
 `spec.utilityVolumes`. It is the only utility volume a VMI may be created
@@ -613,6 +630,22 @@ as a pod volume. Starting the attachment pod together with the launcher pod
 would need a known MCS level for both, e.g. one chosen by the VMI
 controller. A migration target never resumes from the state.
 
+Kubernetes protects a PVC from deletion only once a pod using it has a node.
+Until then, a disk PVC of the resuming VM can still be deleted and created
+again under the same name. So before it creates the attachment pod, i.e. once
+the launcher runs, the VMI controller checks with live reads that
+
+- the VM records this VMI, and no other one, as resuming from this state:
+  `Restoring`, its `restoreUID`, the same claim and no discard. The status of
+  the VM is only written with optimistic concurrency, so a VMI created from an
+  outdated VM, e.g. for a state that was used already, is never recorded there;
+- the UIDs of the disk PVCs are the ones the state was saved with.
+
+Otherwise it does not attach the state, without which virt-handler cannot
+commit to the restore, and looks again every 2 s. The VM controller deletes a
+VMI that waits for a state the VM does not offer to it, and starts the VM
+again. If the disks changed, it discards the state.
+
 ### Node placement
 
 A state can only resume on a node whose CPU can run the saved guest CPU. The VM
@@ -626,6 +659,9 @@ a migration target pod, and adds it to the node selector of the resuming VMI:
   its first node, so they come from the node selector of its launcher pod, and
   from the labels of the source node otherwise;
 - for host-passthrough, the same host CPU and features as the source node.
+
+A VM on an amd64 node without a CPU vendor label, e.g. one the node labeller
+skips, cannot hibernate.
 
 The node must also be able to attach the state. Its PVC is hot plugged, so the
 scheduler does not see it when it places the launcher pod. The VM controller
@@ -653,11 +689,13 @@ most once, and it is discarded when:
   instancetype and preference matchers and the DataVolume templates, but not
   the run strategy or metadata. A changed spec would usually also change the
   guest ABI, which libvirt refuses anyway;
-- a disk PVC was replaced, e.g. by a `VirtualMachineRestore`, which recreates
-  the PVCs (`VolumeClaimUIDs`);
+- a disk PVC was replaced or is missing, e.g. after a `VirtualMachineRestore`,
+  which recreates the PVCs (`VolumeClaimUIDs`). A save waits until the PVCs of
+  all disks are known;
 - a VMI of the VM booted without the state, e.g. because the feature gate was
-  turned off. Any VMI that is not the source and has no `savedStateSource`
-  discards the state;
+  turned off. Any VMI that is not the source and has no
+  `savedStateSource`, or that ran without committing to the restore, discards
+  the state;
 - a previous resume never reported back;
 - the VM resumed from it.
 
@@ -797,7 +835,9 @@ Trade-offs:
 - Hibernating a VMI with hotplugged CPU, memory or network interfaces is
   rejected in alpha; it can hibernate again after a restart. The resuming VMI is
   created from the VM template, so it would get another vCPU maximum, boot
-  memory or device layout than the saved guest, which libvirt refuses.
+  memory or device layout than the saved guest, which libvirt refuses. The VM
+  controller compares the VM with the `ControllerRevision` of its last start,
+  and refuses the hibernation when that is gone.
 - A guest agent ping probe reports a guest that is being saved or resumed as
   healthy. Other liveness probes are rejected (see [Save](#save)).
 - A VM with a snapshot in progress cannot hibernate, and a snapshot that starts
@@ -876,7 +916,8 @@ from outside. It reuses utility volumes, which already exist for memory dumps.
 
 - One PVC per hibernated VM, holding at most the plugged guest memory.
 - One Node GET and one pod LIST per hibernation in the VM controller, to record
-  the CPU of the guest, and one PersistentVolume GET per resume.
+  the CPU of the guest. One PersistentVolume GET, one VM GET and one GET per
+  disk PVC for each resume.
 - Hibernating many VMs at once loads the storage like as many migrations to
   storage. There is no rate limit in alpha.
 
@@ -891,6 +932,9 @@ from outside. It reuses utility volumes, which already exist for memory dumps.
   supported, as with live migration.
 - During an upgrade, an old virt-launcher has no `SaveVirtualMachine` RPC. The
   save fails and the VM keeps running.
+- The gate should only be turned on once all components are updated: a
+  virt-handler that predates hibernation boots a VMI that should resume. The VM
+  controller notices that the guest ran, and discards the state.
 
 ## Functional Testing Approach
 
@@ -972,6 +1016,11 @@ from outside. It reuses utility volumes, which already exist for memory dumps.
   and interfaces, and liveness probes that would kill a paused guest, are
   rejected; timeouts no longer depend on another event; the replica set
   template cannot set the saved state source.
+- 2026-12: second round. A committed save is never reported failed or deleted
+  while virt-launcher may run it; a disk PVC replaced while the VM resumes, or a
+  guest that ran without the state, discards the state; every run strategy
+  starts again after a resume that did not run the guest; only the VMI the VM
+  status names gets the volume of the state.
 
 ## Graduation Requirements
 
