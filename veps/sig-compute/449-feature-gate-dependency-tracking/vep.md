@@ -35,8 +35,10 @@ tracking, users have no way to know this except by reading source code or
 contacting the feature gate owner.
 
 This creates two problems:
-1. **Silent failures for users** — enabling a gate without its dependencies
-   causes unexpected behavior with no clear error message.
+1. **Late validation for users** — when a user enables a feature gate without
+   its dependency, there is no validation at the CRD level. The error only
+   surfaces later when the feature is actually used, making it hard to
+   diagnose the root cause.
 2. **Unsafe graduations for contributors** — a feature can be promoted to GA
    while its dependencies are still in Alpha or Beta, meaning the stable
    feature depends on something that could be removed at any time.
@@ -50,7 +52,7 @@ runtime validation. KubeVirt has no equivalent.
 - Provide a mechanism to declare dependencies between feature gates
 - Warn or block when a feature gate is enabled without its dependencies
 - Prevent graduating a feature to GA when its dependencies are not yet GA
-- Detect and reject cyclical dependencies at registration time
+- Detect and reject cyclical dependencies via unit tests at development time
 
 ## Non Goals
 
@@ -70,13 +72,13 @@ runtime validation. KubeVirt has no equivalent.
 ## User Stories
 
 - As a cluster admin, I want to be told which dependencies are missing when I
-  enable a feature gate, so I don't get silent failures.
+  enable a feature gate, so I get immediate feedback at the CRD level rather
+  than discovering the problem later.
 - As a feature developer, I want to declare that my feature depends on other
-  feature gates, so the system can validate configurations.
+  feature gates, and have unit tests catch invalid dependency configurations
+  (cycles, stability violations) at development time.
 - As a maintainer, I want to prevent accidentally promoting a feature to GA
   when its dependencies are still in Alpha or Beta.
-- As a contributor, I want cyclical dependencies to be detected and rejected
-  at registration time.
 
 ## Repos
 
@@ -96,27 +98,24 @@ the existing feature gate constants (e.g., `featuregate.IOMMUFDGate`,
 `featuregate.PCINUMAAwareTopologyEnabled`). Gates without dependencies
 continue to work unchanged — `DependsOn` defaults to an empty slice.
 
-### Validation at Registration Time
+### Developer-Time Validation (Unit Tests)
 
-When gates are registered during `init()`, three checks run:
+The following checks are enforced via unit tests in the test suite, giving
+developers instant feedback during development rather than at runtime:
 
 **1. Dependency existence check** — all gates listed in `DependsOn` must
-be registered. If a dependency references an unknown gate name (e.g., due
-to a typo), registration fails immediately.
+reference a registered gate name. If a dependency references an unknown
+gate (e.g., due to a typo), the unit test fails.
 
 **2. Stability ordering** — a feature cannot depend on something less
 stable than itself. Stability levels from lowest to highest are:
 Deprecated, Alpha, Beta, GA. For example, a Beta gate cannot depend on an
-Alpha gate, and a GA gate cannot depend on a Beta gate. This prevents a
-stable feature from depending on something that could be removed.
+Alpha gate, and a GA gate cannot depend on a Beta gate. This is validated
+in unit tests so contributors get immediate CI feedback.
 
 **3. DFS cycle detection** — the full dependency graph is traversed using
 depth-first search to detect circular dependencies (e.g., A depends on B,
-B depends on C, C depends on A). If a cycle is found, registration fails.
-
-If any check fails, the virt-operator reconcile loop will surface the error
-in the KubeVirt CR status conditions, preventing the invalid configuration
-from being applied.
+B depends on C, C depends on A). This is validated in unit tests.
 
 ### Validation at Runtime (User Configuration)
 
@@ -140,9 +139,9 @@ enabled. This avoids redundant checks.
 ### GA Graduation Check
 
 When a gate's State is changed to GA, stability ordering ensures all its
-dependencies are also GA. This is checked at registration time — if a
-contributor submits a PR changing a gate to GA while a dependency is still
-Beta, the build fails.
+dependencies are also GA. This is enforced via unit tests — if a contributor
+submits a PR changing a gate to GA while a dependency is still Beta, the
+unit tests fail and CI blocks the merge.
 
 ## API Examples
 
@@ -160,10 +159,10 @@ enabling `IOMMUFDGate`, the admission webhook returns:
 
 `GraceIOVirtualization is enabled but depends on IOMMUFDGate which is not enabled`
 
-### Cycle detection error
+### Cycle detection (developer-time)
 
 If a developer accidentally creates a circular dependency in the code,
-the virt-operator reconcile loop surfaces the error:
+the unit test suite catches it and fails CI:
 
 `cycle detected with feature gate IOMMUFDGate`
 
@@ -208,6 +207,11 @@ Fully backward compatible. Existing feature gate configurations continue to
 work unchanged. Dependencies are additive — gates without declared dependencies
 behave exactly as before. The `DependsOn` field defaults to an empty slice.
 
+If a user has already enabled a feature gate without its dependency, they
+will receive a warning (Alpha) or error (Beta/GA) when the validation is
+applied. They will need to also enable the dependency gate to resolve the
+issue. No existing configuration is automatically modified.
+
 ## Functional Testing Approach
 
 - Unit tests for dependency validation (missing dependencies detected)
@@ -226,10 +230,10 @@ behave exactly as before. The `DependsOn` field defaults to an empty slice.
 
 - [ ] Feature gate guards all code changes
 - [ ] DependsOn field added to FeatureGate struct
-- [ ] DFS cycle detection at registration time
-- [ ] Stability ordering validation
-- [ ] Runtime dependency validation with warnings
-- [ ] Unit tests for all above
+- [ ] Unit tests for DFS cycle detection (catches circular dependencies)
+- [ ] Unit tests for stability ordering (catches invalid dependency stability levels)
+- [ ] Unit tests for dependency existence (catches unknown gate references)
+- [ ] Runtime dependency validation with warnings (via admission webhook)
 - [ ] Initial dependency declarations for known dependencies
 
 ### Beta
