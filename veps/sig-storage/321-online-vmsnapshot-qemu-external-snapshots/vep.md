@@ -204,8 +204,8 @@ action for every snapshotable disk. QEMU executes them all atomically in
 sub-millisecond time. Non-snapshotable disks (cloud-init, ephemeral) are
 marked with `snapshot='no'` in the XML.
 
-External mode needs a connected guest agent. Without one, the snapshot falls
-back to the Direct flow and is crash-consistent (`NoGuestAgent`).
+Without a guest agent, External mode skips the freeze. The snapshot is
+crash-consistent, with all disks at the same point in time (`NoGuestAgent`).
 
 After this call:
 - The original disk images (disk.img / block devices) are **read-only** - the
@@ -371,9 +371,10 @@ When the VM or the VMSnapshot goes away while the condition is `True`:
 - **VM stop or restart**: the overlays are committed during the graceful
   shutdown. What is left is recovered when the VM starts again (see
   [Crash recovery](#crash-recovery))
-- **VM deletion**: overlays that could not be committed are discarded, with
-  a `SnapshotOverlayDataDiscarded` warning event, since PVCs that outlive
-  the VM can then miss the latest writes
+- **VM deletion**: the overlays are committed during the graceful shutdown,
+  as on stop. What is left is discarded, with a
+  `SnapshotOverlayDataDiscarded` warning event, since PVCs that outlive the
+  VM can then miss the latest writes
 - **VMSnapshot deletion**: the overlays are committed first
 
 A VMSnapshot fails when its VM stops or is deleted before all VolumeSnapshots
@@ -679,8 +680,10 @@ uncommitted overlays has to be recovered first (see
 - [ ] Persistent TPM and EFI state is captured at the freeze point
 - [ ] Virt-launcher confirms that the overlays were in place before the
       snapshot counts as taken
-- [ ] A guest without a guest agent gets a crash-consistent snapshot, as in
-      the Direct flow
+- [ ] A guest without a guest agent gets a crash-consistent External
+      snapshot, without the freeze
+- [ ] PVCs that outlive a deleted VM are annotated when its overlays were
+      discarded
 
 Revisited after Alpha, unchanged:
 
