@@ -164,7 +164,7 @@ A Linux VM therefore produces no device series, and no other metric for it is af
 | Interaction | Type | Originating component | Frequency | Change |
 |---|---|---|---|---|
 | Stats fetch from each virt-launcher | gRPC, node-local socket | virt-handler | once per VMI per poll | unchanged count; response grows by one field |
-| `guest-get-devices` on the guest agent | guest agent command | virt-launcher | once per VM per 5 minutes | **new**, bounded by the command's time-to-live, not by the poll rate |
+| `guest-get-devices` on the guest agent | guest agent command | virt-launcher | once per VM per 5 minutes; on timeout, every poll until [kubevirt/kubevirt#20367](https://github.com/kubevirt/kubevirt/pull/20367) adds a backoff | **new**, bounded by the command's time-to-live unless it times out |
 
 - Response growth is ~6-10 records of ~150 bytes, so 1-2 KB per Windows VMI per poll. Linux VMIs add
   nothing
@@ -194,6 +194,8 @@ Unit:
       rather than retried every scrape
 - [x] `guest-get-devices` added as a VMStatsCollector category, end to end
 - [x] Unit tests for the unsupported-command handling, per Testing above
+- [ ] Windows lane image rebuilt with a guest agent, shared with
+      [VEP #562](../562-guest-driver-packages/vep.md#checklist)
 - [ ] Windows lane test asserting a Windows VMI's stats response carries device data
 
 Dependencies, owned by VEP #143:
@@ -244,6 +246,11 @@ compared only within one device and Windows release.
 An optional ConfigMap named `kubevirt-guest-device-drivers-config` in
 `kubevirt-observability-controller`'s own namespace, normally shipped by the distributor. Upstream
 does not create it; only an annotated example ships in the controller's docs.
+
+> **Note:** VEP #562 replaces this schema with
+> [`v1alpha3`](../562-guest-driver-packages/vep.md#mapping-schema-v1alpha3), which keeps the device
+> minimums and adds driver packages. `v1alpha2` is rejected from then on, see its
+> [migration](../562-guest-driver-packages/vep.md#enablement-on-upgrade).
 
 - Loaded through a controller-runtime watch. The ClusterRole currently grants only `get` on
   ConfigMaps and needs `list` and `watch` added
@@ -478,6 +485,8 @@ Functional, against a cluster with Linux guests only:
 - 2026-11-23: Alert on drivers below a minimum: [#532](https://github.com/kubevirt/enhancements/pull/532)
 - 2026-11-24: Implemented in kubevirt/kubevirt-observability-controller#38, HCO ConfigMap migrated in
   kubevirt/hyperconverged-cluster-operator#4755
+- 2026-12-18: ConfigMap schema superseded by `v1alpha3` in VEP #562:
+  [#563](https://github.com/kubevirt/enhancements/pull/563)
 
 ## Graduation Requirements
 
@@ -533,4 +542,4 @@ A way to disable it if it misbehaves:
 - [ ] Feedback gathered on the ConfigMap schema, including whether `guest_os_version_id` is granular
       enough or a `guest_os_kernel_release` dimension is needed
 - [ ] TTL refined if operational experience calls for it
-- [ ] ConfigMap schema promoted to `version: v1`, with documented `v1alpha2` compatibility
+- [ ] ConfigMap schema promoted to `version: v1`, with documented `v1alpha3` compatibility
